@@ -1,5 +1,7 @@
 package com.liquidos.launcher
 
+import android.animation.TimeInterpolator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
@@ -16,9 +18,11 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -51,10 +55,40 @@ object GlassKit {
         return p
     }
 
-    /** Renders [src] centre-cropped to a small bitmap and blurs it. Cheap, and gives a convincing frosted backdrop. */
-    fun buildBackdrop(src: Drawable, w: Int, h: Int): Bitmap {
-        val bw = maxOf(w / 10, 16)
-        val bh = maxOf(h / 10, 16)
+    /**
+     * Continuous-corner rounded rectangle: straight edges joined by superellipse corners (like iOS),
+     * instead of plain circular arcs, which look "round" rather than "iOS".
+     */
+    fun smoothRoundRect(rect: RectF, radius: Float, n: Double = 5.0): Path {
+        val k = minOf(radius * 1.3f, minOf(rect.width(), rect.height()) / 2f)
+        val e = 2.0 / n
+        val steps = 18
+        val p = Path()
+        fun pt(t: Double, cx: Float, cy: Float, sx: Int, sy: Int) {
+            val dx = (k * Math.pow(Math.cos(t), e)).toFloat()
+            val dy = (k * Math.pow(Math.sin(t), e)).toFloat()
+            p.lineTo(cx + sx * dx, cy + sy * dy)
+        }
+        p.moveTo(rect.left + k, rect.top)
+        p.lineTo(rect.right - k, rect.top)
+        for (i in 0..steps) pt(Math.PI / 2 * (1 - i / steps.toDouble()), rect.right - k, rect.top + k, 1, -1)
+        p.lineTo(rect.right, rect.bottom - k)
+        for (i in 0..steps) pt(Math.PI / 2 * (i / steps.toDouble()), rect.right - k, rect.bottom - k, 1, 1)
+        p.lineTo(rect.left + k, rect.bottom)
+        for (i in 0..steps) pt(Math.PI / 2 * (1 - i / steps.toDouble()), rect.left + k, rect.bottom - k, -1, 1)
+        p.lineTo(rect.left, rect.top + k)
+        for (i in 0..steps) pt(Math.PI / 2 * (i / steps.toDouble()), rect.left + k, rect.top + k, -1, -1)
+        p.close()
+        return p
+    }
+
+    /**
+     * Renders [src] centre-cropped into a bitmap of (w/divisor) x (h/divisor) and optionally box-blurs it.
+     * It is computed once and reused, so nothing is blurred per frame.
+     */
+    fun renderBlurred(src: Drawable, w: Int, h: Int, divisor: Int, radius: Int, passes: Int): Bitmap {
+        val bw = maxOf(w / divisor, 16)
+        val bh = maxOf(h / divisor, 16)
         val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         c.drawColor(Color.rgb(12, 16, 36))
@@ -70,10 +104,12 @@ object GlassKit {
         src.draw(c)
         c.restore()
         src.setBounds(old)
-        val px = IntArray(bw * bh)
-        bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
-        repeat(3) { blur(px, bw, bh, 3) }
-        bmp.setPixels(px, 0, bw, 0, 0, bw, bh)
+        if (radius > 0) {
+            val px = IntArray(bw * bh)
+            bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
+            repeat(passes) { blur(px, bw, bh, radius) }
+            bmp.setPixels(px, 0, bw, 0, 0, bw, bh)
+        }
         return bmp
     }
 
@@ -111,6 +147,111 @@ object GlassKit {
     }
 }
 
+/** Damped-spring step response (HyperOS / iOS style motion). Ends exactly at 1 with a tiny overshoot. */
+class SpringInterpolator(private val damping: Float = 0.82f, private val omega: Float = 11f) : TimeInterpolator {
+    override fun getInterpolation(t: Float): Float {
+        if (t <= 0f) return 0f
+        if (t >= 1f) return 1f
+        val z = damping.toDouble()
+        val w0 = omega.toDouble()
+        val wd = w0 * Math.sqrt(1.0 - z * z)
+        val e = Math.exp(-z * w0 * t)
+        return (1.0 - e * (Math.cos(wd * t) + (z * w0 / wd) * Math.sin(wd * t))).toFloat()
+    }
+}
+
+/**
+ * Real "liquid" glass for Android 13+ (AGSL): the backdrop is refracted by a signed-distance bevel at the edge,
+ * with chromatic dispersion, a specular rim and a soft sheen. If the shader cannot be built on a device it
+ * silently falls back to the simpler drawing path.
+ */
+object Agsl {
+    @Volatile var broken = false
+
+    private const val SRC = """
+uniform shader img;
+uniform float2 origin;
+uniform float2 size;
+uniform float radius;
+uniform float refr;
+uniform float bevel;
+uniform float rimW;
+uniform float blurPx;
+uniform float intensity;
+uniform float4 tint;
+
+float sdBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r, r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0))) - r;
+}
+
+half4 main(float2 frag) {
+    float2 hs = size * 0.5;
+    float2 c = frag - origin - hs;
+    float d = sdBox(c, hs, radius);
+    float cover = clamp(0.5 - d, 0.0, 1.0);
+    float2 grad = float2(
+        sdBox(c + float2(1.0, 0.0), hs, radius) - sdBox(c - float2(1.0, 0.0), hs, radius),
+        sdBox(c + float2(0.0, 1.0), hs, radius) - sdBox(c - float2(0.0, 1.0), hs, radius));
+    float2 n = grad / max(length(grad), 0.0001);
+    float depth = clamp(-d / bevel, 0.0, 1.0);
+    float bend = (1.0 - depth) * (1.0 - depth);
+    float2 off = n * bend * refr;
+    float2 p0 = frag + off;
+    float4 base = float4(img.eval(p0)) * 0.36
+        + float4(img.eval(p0 + float2(blurPx, blurPx))) * 0.16
+        + float4(img.eval(p0 + float2(-blurPx, blurPx))) * 0.16
+        + float4(img.eval(p0 + float2(blurPx, -blurPx))) * 0.16
+        + float4(img.eval(p0 + float2(-blurPx, -blurPx))) * 0.16;
+    float3 col = base.rgb;
+    float k = clamp(bend * 1.4, 0.0, 1.0);
+    col.r = mix(col.r, float4(img.eval(frag + off * 1.25)).r, k);
+    col.b = mix(col.b, float4(img.eval(frag + off * 0.75)).b, k);
+    col = mix(col, tint.rgb, tint.a);
+    float2 L = normalize(float2(-0.55, -0.83));
+    float lit = max(dot(n, L), 0.0);
+    float lit2 = max(dot(n, -L), 0.0);
+    float rimMask = 1.0 - smoothstep(0.0, rimW, -d);
+    float spec = rimMask * (pow(lit, 2.0) * 0.95 + lit2 * 0.35);
+    float glow = bend * (0.05 + 0.10 * lit);
+    float sheen = clamp(1.0 - ((frag.y - origin.y) / size.y) * 2.3, 0.0, 1.0) * 0.09;
+    col = col * (1.0 - 0.10 * lit2 * bend) + float3(spec + glow + sheen);
+    col = clamp(col, float3(0.0), float3(1.0));
+    return half4(half3(col * cover), half(cover));
+}
+"""
+
+    fun available() = Build.VERSION.SDK_INT >= 33 && !broken
+
+    private var shared: Any? = null
+
+    /** One compiled shader for the whole app; uniforms are set immediately before every draw. */
+    fun create(): Any? {
+        shared?.let { return it }
+        val made: Any? = try { RuntimeShader(SRC) } catch (_: Throwable) { broken = true; null }
+        shared = made
+        return made
+    }
+
+    fun configure(
+        holder: Any, bitmap: BitmapShader, ox: Float, oy: Float, w: Float, h: Float, radius: Float,
+        refr: Float, bevel: Float, rimW: Float, blurPx: Float, intensity: Float, tint: FloatArray
+    ): Shader {
+        val s = holder as RuntimeShader
+        s.setInputShader("img", bitmap)
+        s.setFloatUniform("origin", ox, oy)
+        s.setFloatUniform("size", w, h)
+        s.setFloatUniform("radius", radius)
+        s.setFloatUniform("refr", refr)
+        s.setFloatUniform("bevel", bevel)
+        s.setFloatUniform("rimW", rimW)
+        s.setFloatUniform("blurPx", blurPx)
+        s.setFloatUniform("intensity", intensity)
+        s.setFloatUniform("tint", tint[0], tint[1], tint[2], tint[3])
+        return s
+    }
+}
+
 /**
  * Liquid-glass surface. It samples a blurred copy of the wallpaper at the view's own screen position
  * (so the glass really looks frosted), adds a tint veil, a soft top reflection, a magnified "lens" rim that
@@ -141,6 +282,7 @@ class GlassDrawable(
     private val m2 = Matrix()
     private val loc = IntArray(2)
     private val rootLoc = IntArray(2)
+    private var holder: Any? = null
 
     private fun buildPath() {
         rect.set(bounds)
@@ -148,8 +290,7 @@ class GlassDrawable(
         if (squircle) {
             path.set(GlassKit.superellipse(rect))
         } else {
-            val r = minOf(radius, minOf(rect.width(), rect.height()) / 2f)
-            path.addRoundRect(rect, r, r, Path.Direction.CW)
+            path.set(GlassKit.smoothRoundRect(rect, radius))
         }
     }
 
@@ -158,11 +299,13 @@ class GlassDrawable(
         if (b.width() <= 0 || b.height() <= 0) return
         if (b != built) { buildPath(); built.set(b) }
         val save = canvas.save()
-        canvas.clipPath(path)
+        // The liquid shader draws its own anti-aliased edge; only clip when using the fallback.
+        if (!(refract && backdrop != null && Agsl.available())) canvas.clipPath(path)
 
         val bd = backdrop
         val v = callback as? View
         var sampled = false
+        var liquid = false
         if (bd != null && v != null && bd.root.width > 0 && bd.root.height > 0) {
             v.getLocationInWindow(loc)
             bd.root.getLocationInWindow(rootLoc)
@@ -171,46 +314,72 @@ class GlassDrawable(
             m.postTranslate((rootLoc[0] - loc[0]).toFloat(), (rootLoc[1] - loc[1]).toFloat())
             val shader = BitmapShader(bd.bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             shader.setLocalMatrix(m)
-            paint.style = Paint.Style.FILL
-            paint.shader = shader
-            paint.alpha = (255 * (0.40f + 0.60f * intensity)).toInt()
-            canvas.drawRect(rect, paint)
-            paint.shader = null
-            paint.alpha = 255
             sampled = true
+            if (refract && Agsl.available()) {
+                if (holder == null) holder = Agsl.create()
+                val h = holder
+                if (h != null) {
+                    val minDim = minOf(rect.width(), rect.height())
+                    val corner = if (squircle) minDim * 0.36f else minOf(radius * 1.15f, minDim / 2f)
+                    val tintA = (veil * (0.25f + 0.8f * intensity)).coerceIn(0.02f, 0.5f)
+                    paint.shader = Agsl.configure(
+                        h, shader, rect.left, rect.top, rect.width(), rect.height(), corner,
+                        density * (17f - 9f * intensity),
+                        (minDim * 0.25f).coerceIn(10f * density, 28f * density),
+                        1.7f * density, density * (0.8f + 2.4f * intensity), intensity,
+                        floatArrayOf(tint[0] / 255f, tint[1] / 255f, tint[2] / 255f, tintA)
+                    )
+                    paint.style = Paint.Style.FILL
+                    paint.alpha = 255
+                    canvas.drawRect(rect, paint)
+                    paint.shader = null
+                    liquid = true
+                }
+            }
+            if (!liquid) {
+                canvas.clipPath(path)
+                paint.style = Paint.Style.FILL
+                paint.shader = shader
+                paint.alpha = (255 * (0.40f + 0.60f * intensity)).toInt()
+                canvas.drawRect(rect, paint)
+                paint.shader = null
+                paint.alpha = 255
+            }
         }
 
-        // Tint veil: the Clear <-> Tinted slider scales how milky the glass is.
-        val veilAlpha = (veil * (0.5f + 1.0f * intensity) + if (sampled) 0f else 0.10f).coerceIn(0.03f, 0.72f)
-        paint.style = Paint.Style.FILL
-        paint.color = Color.argb((veilAlpha * 255).toInt(), tint[0], tint[1], tint[2])
-        canvas.drawRect(rect, paint)
-
-        if (refract) {
-            paint.shader = LinearGradient(
-                0f, rect.top, 0f, rect.bottom,
-                intArrayOf(Color.argb(78, 255, 255, 255), Color.argb(14, 255, 255, 255), Color.TRANSPARENT, Color.argb(34, 4, 8, 22)),
-                floatArrayOf(0f, 0.30f, 0.62f, 1f), Shader.TileMode.CLAMP
-            )
+        if (!liquid) {
+            canvas.clipPath(path)
+            val veilAlpha = (veil * (0.35f + 0.9f * intensity) + if (sampled) 0f else 0.10f).coerceIn(0.03f, 0.6f)
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb((veilAlpha * 255).toInt(), tint[0], tint[1], tint[2])
             canvas.drawRect(rect, paint)
-            paint.shader = null
-            if (sampled && bd != null) {
-                // Lens rim: re-sample the backdrop slightly magnified near the edge to fake refraction.
-                val ringW = minOf(minOf(rect.width(), rect.height()) * 0.18f, 13f * density)
-                m2.set(m)
-                m2.postScale(1.14f, 1.14f, rect.centerX(), rect.centerY())
-                val sh = BitmapShader(bd.bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                sh.setLocalMatrix(m2)
-                ring.shader = sh
-                ring.strokeWidth = ringW * 2f
-                ring.alpha = 205
-                canvas.drawPath(path, ring)
-                ring.shader = null
+
+            if (refract) {
+                paint.shader = LinearGradient(
+                    0f, rect.top, 0f, rect.bottom,
+                    intArrayOf(Color.argb(78, 255, 255, 255), Color.argb(14, 255, 255, 255), Color.TRANSPARENT, Color.argb(34, 4, 8, 22)),
+                    floatArrayOf(0f, 0.30f, 0.62f, 1f), Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(rect, paint)
+                paint.shader = null
+                if (sampled && bd != null) {
+                    // Lens rim: re-sample the backdrop slightly magnified near the edge to fake refraction.
+                    val ringW = minOf(minOf(rect.width(), rect.height()) * 0.18f, 13f * density)
+                    m2.set(m)
+                    m2.postScale(1.14f, 1.14f, rect.centerX(), rect.centerY())
+                    val sh = BitmapShader(bd.bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    sh.setLocalMatrix(m2)
+                    ring.shader = sh
+                    ring.strokeWidth = ringW * 2f
+                    ring.alpha = 205
+                    canvas.drawPath(path, ring)
+                    ring.shader = null
+                }
             }
         }
         canvas.restoreToCount(save)
 
-        if (rim) {
+        if (rim && !liquid) {
             paint.shader = LinearGradient(
                 rect.left, rect.top, rect.right, rect.bottom,
                 intArrayOf(Color.argb(210, 255, 255, 255), Color.argb(34, 255, 255, 255), Color.argb(120, 255, 255, 255)),
@@ -423,9 +592,23 @@ class PagerScroll(ctx: Context, private val onPosition: (Float) -> Unit) : Horiz
 
     override fun fling(velocityX: Int) {}
 
-    fun goTo(page: Int) { smoothScrollTo(page * pageWidth, 0) }
+    private var snapAnim: ValueAnimator? = null
+
+    fun goTo(page: Int) {
+        val target = page * pageWidth
+        val from = scrollX
+        snapAnim?.cancel()
+        if (from == target) return
+        snapAnim = ValueAnimator.ofInt(from, target).apply {
+            duration = 480L
+            interpolator = SpringInterpolator(0.84f, 11f)
+            addUpdateListener { scrollTo(it.animatedValue as Int, 0) }
+            start()
+        }
+    }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) snapAnim?.cancel()
         val t = tracker ?: VelocityTracker.obtain().also { tracker = it }
         t.addMovement(ev)
         val handled = super.onTouchEvent(ev)

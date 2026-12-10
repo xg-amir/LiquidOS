@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4 — Liquid glass, smoother motion, widget fix
+- Liquid Glass is now a real refraction shader on Android 13+ (AGSL): the background bends at the glass edge with chromatic dispersion, a specular rim and a soft sheen, instead of a frosted blur. Older Android versions use an improved non-shader fallback. Validated with Skia's shader compiler.
+- Continuous (iOS-style) corners on the dock, menus, widgets and every glass panel instead of plain circular arcs.
+- Motion: spring physics for page snapping, overlays, folder open from the icon, press feedback and screen entry; the display's highest refresh rate is requested.
+- Smoothness: the wallpaper is blurred once into a cached bitmap instead of a live full-screen GPU blur, and returning from an app no longer rebuilds the home screen unless something changed.
+- Edit mode: the jiggle is slower and gentler, and layout inset changes can no longer rebuild the screen while editing or dragging.
+- Widgets: own widget picker (the system picker is missing on many Xiaomi/HyperOS phones), the widget ID is kept through bind and configure steps so widgets are actually saved, iOS widget sizes (small, medium, large) and rounded corners.
+- Default wallpaper blur is lower (6) so the glass has something to refract.
+
 ## 1.0.3 — Launcher detection fix
 - Fixed the manifest so Android recognises the app as a Home app: removed the invalid `android.intent.category.MAIN` category that stopped the HOME filter from ever matching.
 - Added a LAUNCHER entry so the app has its own icon and can be opened from another launcher.

@@ -75,6 +75,12 @@ class MainActivity : Activity() {
     private var wallpaperKey: String? = null
     private var wallpaperDrawable: Drawable? = null
     private var backdropBitmap: Bitmap? = null
+    private var backdropKey: String? = null
+    private var appsSignature = ""
+    private var needsRebuild = false
+    private var pendingWidgetId = -1
+    private var homeGridW = 0
+    private val spring = SpringInterpolator()
     private val prefs get() = getPreferences(MODE_PRIVATE)
     private val pickWidgetRequest = 4101
     private val bindWidgetRequest = 4102
@@ -109,6 +115,20 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
             View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        try {
+            // Ask for the display's highest refresh rate at the current resolution (90/120 Hz panels).
+            @Suppress("DEPRECATION")
+            val display = windowManager.defaultDisplay
+            val cur = display.mode
+            val best = display.supportedModes
+                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+            if (best != null) {
+                val lp = window.attributes
+                lp.preferredDisplayModeId = best.modeId
+                window.attributes = lp
+            }
+        } catch (_: Exception) { }
         widgetManager = AppWidgetManager.getInstance(this)
         widgetHost = AppWidgetHost(this, HOST_ID)
         widgetIds.addAll(prefs.getString(KEY_WIDGETS, "").orEmpty()
@@ -121,18 +141,23 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Home button pressed while we are already the launcher: go back to the first page.
+        // Home button while we are already the launcher: close things and glide back to the first page.
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
-            editMode = false
-            drawerOpen = false
-            currentPage = 0
-            dismissOverlayQuiet()
+            dragging = false
+            if (drawerOpen || editMode) {
+                editMode = false
+                drawerOpen = false
+                currentPage = 0
+                needsRebuild = true
+            } else {
+                if (overlay != null) dismissOverlay()
+                pager?.goTo(0)
+            }
         }
     }
 
     override fun onStart() {
         super.onStart()
-        wallpaperKey = null
         if (::widgetHost.isInitialized) try { widgetHost.startListening() } catch (_: Exception) { }
     }
 
@@ -146,8 +171,12 @@ class MainActivity : Activity() {
         super.onResume()
         if (skipNextResume) { skipNextResume = false; return }
         if (::root.isInitialized) {
-            loadApps()
-            if (!drawerOpen) showHome()
+            // Only rebuild when something actually changed; rebuilding on every return caused the stutter.
+            val changed = loadApps(false)
+            if (!drawerOpen && (changed || needsRebuild)) {
+                needsRebuild = false
+                showHome()
+            }
         }
     }
 
@@ -225,10 +254,13 @@ class MainActivity : Activity() {
         return out.take(4)
     }
 
-    private fun loadApps() {
-        apps.clear()
+    private fun loadApps(force: Boolean = true): Boolean {
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val matches = packageManager.queryIntentActivities(query, PackageManager.MATCH_ALL)
+        val signature = matches.map { it.activityInfo.packageName }.sorted().joinToString(",")
+        if (!force && signature == appsSignature && apps.isNotEmpty()) return false
+        appsSignature = signature
+        apps.clear()
         apps.addAll(matches.mapNotNull { info ->
             val pkg = info.activityInfo.packageName
             if (pkg == packageName) null else LaunchApp(
@@ -270,6 +302,7 @@ class MainActivity : Activity() {
             }
         }
         saveItems()
+        return true
     }
 
     private fun isOnHome(pkg: String): Boolean =
@@ -387,29 +420,32 @@ class MainActivity : Activity() {
         val d = decodeWallpaper()
         wallpaperDrawable = d
         wallpaperKey = key
-        backdropBitmap = null
         return d
     }
 
+    /** The wallpaper as shown on screen (already blurred), cached. The glass samples this same bitmap. */
+    private fun wallpaperBitmap(w: Int, h: Int): Bitmap {
+        val blur = if (prefs.getBoolean(KEY_PERFORMANCE, false)) 0 else prefs.getInt(KEY_WALLPAPER_BLUR, 6)
+        val key = "${wallpaperKeyNow()}|$blur|$w|$h"
+        val cached = backdropBitmap
+        if (cached != null && key == backdropKey) return cached
+        val src = currentWallpaper()
+        val bmp = if (blur > 0) GlassKit.renderBlurred(src, w, h, 3, maxOf(1, blur / 3), 3)
+            else GlassKit.renderBlurred(src, w, h, 1, 0, 0)
+        backdropBitmap = bmp
+        backdropKey = key
+        return bmp
+    }
+
     private fun addWallpaperBackground(target: FrameLayout) {
+        val (w, h) = screenSize()
+        val bmp = wallpaperBitmap(w, h)
         val image = ImageView(this).apply {
-            setImageDrawable(currentWallpaper())
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(bmp)
+            scaleType = ImageView.ScaleType.FIT_XY
             contentDescription = "Launcher wallpaper"
         }
-        val blur = prefs.getInt(KEY_WALLPAPER_BLUR, 14)
-        val performanceMode = prefs.getBoolean(KEY_PERFORMANCE, false)
-        if (android.os.Build.VERSION.SDK_INT >= 31 && blur > 0 && !performanceMode) {
-            image.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            image.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
-                blur.toFloat().coerceAtMost(24f), blur.toFloat().coerceAtMost(24f),
-                android.graphics.Shader.TileMode.CLAMP
-            ))
-        }
         target.addView(image, FrameLayout.LayoutParams(-1, -1))
-        val dm = resources.displayMetrics
-        val bmp = backdropBitmap ?: GlassKit.buildBackdrop(currentWallpaper(), dm.widthPixels, dm.heightPixels)
-            .also { backdropBitmap = it }
         backdrop = Backdrop(bmp, target)
     }
 
@@ -488,7 +524,7 @@ class MainActivity : Activity() {
         if (t != insetTop || b != insetBottom) {
             insetTop = t
             insetBottom = b
-            if (rebuild && !drawerOpen) refresh()
+            if (rebuild && !drawerOpen && !editMode && !dragging && overlay == null) refresh()
         }
     }
 
@@ -539,8 +575,7 @@ class MainActivity : Activity() {
         val sidePad = (screenW - gridW) / 2
         val iconPx = iconSizePx()
         val rowPitch = pt(97f)
-        val widgetCount = widgetIds.size.coerceAtMost(2)
-        val widgetsH = widgetCount * pt(171f)
+        homeGridW = gridW
         val dockH = pt(94f)
         val dockBottom = maxOf(bottomInset, pt(21f))
         val dotsH = pt(18f)
@@ -548,6 +583,8 @@ class MainActivity : Activity() {
         val gridTop = topInset + pt(24f)
         val bottomStack = dotsH + pillH + pt(12f) + dockH + dockBottom
         val pagerH = screenH - gridTop - bottomStack
+        val shown = shownWidgets(pagerH - rowPitch)
+        val widgetsH = shown.sumOf { id -> widgetManager.getAppWidgetInfo(id)?.let { widgetSizePx(it).second + pt(16f) } ?: 0 }
         val rowsFull = (pagerH / rowPitch).coerceIn(1, 6)
         val rows0 = ((pagerH - widgetsH) / rowPitch).coerceIn(1, rowsFull)
         val cap0 = cols * rows0
@@ -573,7 +610,7 @@ class MainActivity : Activity() {
         ps.pageWidth = screenW
         pager = ps
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (p in starts.indices) row.addView(buildHomePage(p, cols, rowPitch, widgetsH, widgetCount, cellW, sidePad), LinearLayout.LayoutParams(screenW, -1))
+        for (p in starts.indices) row.addView(buildHomePage(p, cols, rowPitch, widgetsH, shown, cellW, sidePad), LinearLayout.LayoutParams(screenW, -1))
         row.addView(buildLibraryPage(screenW, gridW), LinearLayout.LayoutParams(screenW, -1))
         ps.addView(row, ViewGroup.LayoutParams(-2, -1))
         ps.post { ps.scrollTo(currentPage * screenW, 0) }
@@ -600,7 +637,7 @@ class MainActivity : Activity() {
             clipChildren = false
             // Padding makes the dock icons sit exactly under the home-screen grid columns.
             setPadding((sidePad - dockMargin).coerceAtLeast(0), 0, (sidePad - dockMargin).coerceAtLeast(0), 0)
-            background = glassSurface(0.36f, pt(36f).toFloat(), KEY_DOCK_ALPHA)
+            background = glassSurface(0.36f, pt(38f).toFloat(), KEY_DOCK_ALPHA)
         }
         dockPackages.mapNotNull { appOf(it) }.forEach { app ->
             dock.addView(appCell(app, true, CTX_DOCK), LinearLayout.LayoutParams(0, -2, 1f))
@@ -621,7 +658,7 @@ class MainActivity : Activity() {
         animateNext = true
     }
 
-    private fun buildHomePage(page: Int, cols: Int, rowH: Int, widgetsH: Int, widgetCount: Int, cellW: Int, sidePad: Int): View {
+    private fun buildHomePage(page: Int, cols: Int, rowH: Int, widgetsH: Int, shown: List<Int>, cellW: Int, sidePad: Int): View {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
@@ -646,10 +683,10 @@ class MainActivity : Activity() {
                 else -> true
             }
         }
-        if (page == 0 && widgetCount > 0) {
+        if (page == 0 && shown.isNotEmpty()) {
             val wc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
             widgetContainer = wc
-            renderHomeWidgets()
+            renderHomeWidgets(shown)
             container.addView(wc, LinearLayout.LayoutParams(-1, widgetsH))
         } else if (page == 0) {
             widgetContainer = null
@@ -704,7 +741,7 @@ class MainActivity : Activity() {
                 glassSurface(0.22f, pt(26).toFloat(), null, false)
             ) { v, slot ->
                 if (slot in first.indices) openApp(first[slot], v)
-                else showFolderOverlay(name, list.map { it.packageName }, null)
+                else showFolderOverlay(name, list.map { it.packageName }, null, v)
             }
             val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             cell.addView(tile, LinearLayout.LayoutParams(tileSize, tileSize))
@@ -754,10 +791,10 @@ class MainActivity : Activity() {
         preview.contentDescription = f.name
         return buildCell(
             preview, if (prefs.getBoolean(KEY_LABELS, true)) f.name else null, iconSizePx(), editMode, "F|" + f.id,
-            { showFolderOverlay(f.name, f.pkgs, f.id) },
+            { showFolderOverlay(f.name, f.pkgs, f.id, preview) },
             {
                 showMenu(preview, listOf(
-                    Act("Rename") { showFolderOverlay(f.name, f.pkgs, f.id) },
+                    Act("Rename") { showFolderOverlay(f.name, f.pkgs, f.id, preview) },
                     Act("Edit Home Screen") { editMode = true; showHome() },
                     Act("Delete Folder", true) { dissolveFolder(f.id) }
                 ))
@@ -810,6 +847,15 @@ class MainActivity : Activity() {
                 onMenu()
                 true
             }
+            cell.setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(110)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(380).setInterpolator(spring).start()
+                }
+                false
+            }
         }
         if (editable) startJiggle(cell)
         return cell
@@ -861,11 +907,13 @@ class MainActivity : Activity() {
 
     private fun startJiggle(v: View) {
         if (prefs.getBoolean(KEY_PERFORMANCE, false)) return
-        val a = ObjectAnimator.ofFloat(v, View.ROTATION, -1.8f, 1.8f).apply {
-            duration = 105L + (Math.random() * 35).toLong()
+        val flip = if (Math.random() < 0.5) 1f else -1f
+        val a = ObjectAnimator.ofFloat(v, View.ROTATION, -1.0f * flip, 1.0f * flip).apply {
+            duration = 165L + (Math.random() * 45).toLong()
             repeatCount = ObjectAnimator.INFINITE
             repeatMode = ObjectAnimator.REVERSE
-            startDelay = (Math.random() * 90).toLong()
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            startDelay = (Math.random() * 160).toLong()
         }
         a.start()
         jiggles.add(a)
@@ -1001,10 +1049,11 @@ class MainActivity : Activity() {
         menu.alpha = 0f
         menu.scaleX = 0.9f
         menu.scaleY = 0.9f
-        menu.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150).start()
+        menu.pivotY = 0f
+        menu.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(360).setInterpolator(spring).start()
     }
 
-    private fun showFolderOverlay(title: String, pkgs: List<String>, folderId: String?) {
+    private fun showFolderOverlay(title: String, pkgs: List<String>, folderId: String?, anchor: View? = null) {
         dismissOverlay()
         val screenW = resources.displayMetrics.widthPixels
         val scrim = FrameLayout(this).apply {
@@ -1049,10 +1098,19 @@ class MainActivity : Activity() {
         folderTitleId = folderId
         panel.requestFocus()
         panel.alpha = 0f
-        panel.scaleX = 0.82f
-        panel.scaleY = 0.82f
-        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190)
-            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        panel.scaleX = if (anchor != null) 0.3f else 0.85f
+        panel.scaleY = panel.scaleX
+        panel.post {
+            if (anchor != null) {
+                val al = IntArray(2)
+                val pl = IntArray(2)
+                anchor.getLocationInWindow(al)
+                panel.getLocationInWindow(pl)
+                panel.pivotX = (al[0] + anchor.width / 2 - pl[0]).toFloat()
+                panel.pivotY = (al[1] + anchor.height / 2 - pl[1]).toFloat()
+            }
+            panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(460).setInterpolator(spring).start()
+        }
     }
 
     private fun appMenu(app: LaunchApp, anchor: View, ctx: Int, folderId: String?) {
@@ -1179,7 +1237,7 @@ class MainActivity : Activity() {
                     4 -> toggleSetting("Reflections & lens rim", KEY_REFLECTIONS, true)
                     5 -> toggleSetting("Edge highlights", KEY_EDGES, true)
                     6 -> showSlider("Dock transparency", KEY_DOCK_ALPHA, 5, 60, 36, "%", true)
-                    7 -> showSlider("Wallpaper blur", KEY_WALLPAPER_BLUR, 0, 24, 14, "", true)
+                    7 -> showSlider("Wallpaper blur", KEY_WALLPAPER_BLUR, 0, 24, 6, "", true)
                     8 -> showSlider("Wallpaper dim", KEY_WALLPAPER_DIM, 0, 60, 14, "%", true)
                     9 -> showWallpaperPicker()
                     10 -> chooseSetting("Grid columns", arrayOf("4 columns", "5 columns"), KEY_COLUMNS, 4, intArrayOf(4, 5))
@@ -1217,30 +1275,23 @@ class MainActivity : Activity() {
             }
             return
         }
+        val wid = if (id != -1) id else pendingWidgetId
         when (requestCode) {
-            pickWidgetRequest -> {
-                if (resultCode == RESULT_OK && id != -1) {
-                    val info = widgetManager.getAppWidgetInfo(id)
-                    if (info != null && widgetManager.bindAppWidgetIdIfAllowed(id, info.provider)) {
-                        finishWidgetSetup(id, info)
-                    } else if (info != null) {
-                        val bind = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
-                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
-                        }
-                        startActivityForResult(bind, bindWidgetRequest)
-                    } else if (id != -1) widgetHost.deleteAppWidgetId(id)
+            bindWidgetRequest -> {
+                if (resultCode == RESULT_OK && wid != -1) {
+                    val info = widgetManager.getAppWidgetInfo(wid)
+                    if (info != null) finishWidgetSetup(wid, info) else widgetHost.deleteAppWidgetId(wid)
+                } else if (wid != -1) {
+                    widgetHost.deleteAppWidgetId(wid)
                 }
             }
-            bindWidgetRequest -> {
-                if (resultCode == RESULT_OK && id != -1) {
-                    widgetManager.getAppWidgetInfo(id)?.let { finishWidgetSetup(id, it) }
-                } else if (id != -1) widgetHost.deleteAppWidgetId(id)
-            }
             configureWidgetRequest -> {
-                if (resultCode == RESULT_OK && id != -1) {
-                    widgetManager.getAppWidgetInfo(id)?.let { saveWidget(id); showHome() }
-                } else if (id != -1) removeWidget(id, false)
+                if (resultCode == RESULT_OK && wid != -1) {
+                    saveWidget(wid)
+                    showHome()
+                } else if (wid != -1) {
+                    widgetHost.deleteAppWidgetId(wid)
+                }
             }
         }
     }
@@ -1260,25 +1311,110 @@ class MainActivity : Activity() {
         setOnClickListener { action() }
     }
 
+    private fun appLabelOf(pkg: String): String = try {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+    } catch (_: Exception) { pkg }
+
+    /** Own widget picker: the system picker (ACTION_APPWIDGET_PICK) is missing on many Xiaomi/HyperOS builds. */
     private fun pickWidget() {
+        val pm = packageManager
+        val providers = try {
+            widgetManager.installedProviders.filter {
+                (it.widgetFeatures and AppWidgetProviderInfo.WIDGET_FEATURE_HIDE_FROM_PICKER) == 0
+            }
+        } catch (_: Exception) { emptyList() }
+        if (providers.isEmpty()) {
+            Toast.makeText(this, "No widgets are available on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val d = resources.displayMetrics.density
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(4), dp(6), dp(4)) }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Add Widget")
+            .setView(ScrollView(this).apply { addView(list) })
+            .setNegativeButton("Cancel", null)
+            .create()
+        providers.sortedWith(compareBy({ appLabelOf(it.provider.packageName).lowercase() }, { it.loadLabel(pm).toString().lowercase() }))
+            .forEach { info ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    isClickable = true
+                    setOnClickListener { dialog.dismiss(); startBind(info) }
+                }
+                val preview = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    try { setImageDrawable(info.loadPreviewImage(this@MainActivity, 0) ?: info.loadIcon(this@MainActivity, 0)) } catch (_: Exception) { }
+                }
+                row.addView(preview, LinearLayout.LayoutParams(dp(72), dp(56)))
+                val cellsW = ((info.minWidth / d + 30f) / 70f).toInt().coerceAtLeast(1)
+                val cellsH = ((info.minHeight / d + 30f) / 70f).toInt().coerceAtLeast(1)
+                val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                texts.addView(TextView(this).apply { text = info.loadLabel(pm); textSize = 15f; setSingleLine(true) })
+                texts.addView(TextView(this).apply {
+                    text = "${appLabelOf(info.provider.packageName)} · ${cellsW}×${cellsH}"
+                    textSize = 12f
+                    alpha = 0.65f
+                    setSingleLine(true)
+                })
+                row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+                list.addView(row, LinearLayout.LayoutParams(-1, -2))
+            }
+        dialog.show()
+    }
+
+    private fun startBind(info: AppWidgetProviderInfo) {
         val id = widgetHost.allocateAppWidgetId()
-        val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-        try { startActivityForResult(intent, pickWidgetRequest) }
-        catch (_: Exception) { widgetHost.deleteAppWidgetId(id); Toast.makeText(this, "No widget picker is available", Toast.LENGTH_SHORT).show() }
+        pendingWidgetId = id
+        if (widgetManager.bindAppWidgetIdIfAllowed(id, info.provider)) {
+            finishWidgetSetup(id, info)
+        } else {
+            val bind = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+            }
+            try { startActivityForResult(bind, bindWidgetRequest) }
+            catch (_: Exception) {
+                widgetHost.deleteAppWidgetId(id)
+                pendingWidgetId = -1
+                Toast.makeText(this, "This device blocked adding that widget", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun finishWidgetSetup(id: Int, info: AppWidgetProviderInfo) {
         if (info.configure != null) {
-            val configure = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
-                component = info.configure
-                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+            try {
+                widgetHost.startAppWidgetConfigureActivityForResult(this, id, 0, configureWidgetRequest, null)
+            } catch (_: Exception) {
+                saveWidget(id)
+                showHome()
             }
-            try { startActivityForResult(configure, configureWidgetRequest) }
-            catch (_: Exception) { saveWidget(id); showHome() }
         } else {
             saveWidget(id)
             showHome()
         }
+    }
+
+    /** iOS widget sizes: small 155x155 pt, medium 329x155 pt, large 329x345 pt. */
+    private fun widgetSizePx(info: AppWidgetProviderInfo): Pair<Int, Int> {
+        val d = resources.displayMetrics.density
+        val wide = info.minWidth / d > 200f
+        val tall = info.minHeight / d > 200f
+        return Pair(if (wide) homeGridW else pt(155f), if (tall) pt(345f) else pt(155f))
+    }
+
+    /** The newest (up to two) widgets that fit in [maxH] pixels of the first page. */
+    private fun shownWidgets(maxH: Int): List<Int> {
+        var total = 0
+        val out = mutableListOf<Int>()
+        for (id in widgetIds.takeLast(2).reversed()) {
+            val info = widgetManager.getAppWidgetInfo(id) ?: continue
+            val h = widgetSizePx(info).second + pt(16f)
+            if (total + h <= maxH) { out.add(0, id); total += h }
+        }
+        return out
     }
 
     private fun saveWidget(id: Int) {
@@ -1296,24 +1432,31 @@ class MainActivity : Activity() {
         showHome()
     }
 
-    private fun renderHomeWidgets() {
+    private fun renderHomeWidgets(ids: List<Int>) {
         val container = widgetContainer ?: return
         container.removeAllViews()
-        widgetIds.takeLast(2).forEach { id ->
+        ids.forEach { id ->
             val info = widgetManager.getAppWidgetInfo(id)
             if (info == null) {
                 widgetIds.remove(id)
                 return@forEach
             }
             try {
+                val (w, h) = widgetSizePx(info)
                 val hostView: AppWidgetHostView = widgetHost.createView(this, id, info)
-                hostView.setAppWidget(id, info)
                 val d = resources.displayMetrics.density
-                val wDp = (pt(360f) / d).toInt()
-                val hDp = (pt(155f) / d).toInt()
+                val wDp = (w / d).toInt()
+                val hDp = (h / d).toInt()
                 hostView.updateAppWidgetSize(Bundle(), wDp, hDp, wDp, hDp)
-                hostView.setPadding(dp(4), dp(4), dp(4), dp(4))
-                hostView.background = glassSurface(0.18f, pt(22f).toFloat())
+                hostView.setPadding(0, 0, 0, 0)
+                hostView.background = glassSurface(0.16f, pt(22f).toFloat())
+                val radius = pt(22f).toFloat()
+                hostView.outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, radius)
+                    }
+                }
+                hostView.clipToOutline = true
                 hostView.setOnLongClickListener {
                     android.app.AlertDialog.Builder(this)
                         .setTitle("Home widget")
@@ -1323,7 +1466,10 @@ class MainActivity : Activity() {
                         .show()
                     true
                 }
-                container.addView(hostView, LinearLayout.LayoutParams(-1, pt(155f)).apply { bottomMargin = pt(16f) })
+                container.addView(hostView, LinearLayout.LayoutParams(w, h).apply {
+                    bottomMargin = pt(16f)
+                    gravity = Gravity.START
+                })
             } catch (_: Exception) {
                 container.addView(actionChip("Widget unavailable · tap to remove") { removeWidget(id) },
                     LinearLayout.LayoutParams(-1, dp(48)))
@@ -1560,13 +1706,14 @@ class MainActivity : Activity() {
         val prefs = getPreferences(MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_MOTION, true) || prefs.getBoolean(KEY_PERFORMANCE, false)) {
             view.alpha = 1f
-            view.translationY = 0f
+            view.scaleX = 1f
+            view.scaleY = 1f
             return
         }
         view.alpha = 0f
-        view.translationY = dp(6).toFloat()
-        view.animate().alpha(1f).translationY(0f).setDuration(190L)
-            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        view.scaleX = 0.965f
+        view.scaleY = 0.965f
+        view.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(420L).setInterpolator(spring).start()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
