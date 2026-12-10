@@ -1,0 +1,1604 @@
+package com.liquidos.launcher
+
+import android.animation.ObjectAnimator
+import android.app.Activity
+import android.app.ActivityOptions
+import android.app.WallpaperManager
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetHostView
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.view.DragEvent
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.abs
+import kotlin.math.hypot
+import rikka.shizuku.Shizuku
+
+class MainActivity : Activity() {
+    private lateinit var root: FrameLayout
+    private var drawerOpen = false
+    private var editMode = false
+    private var dragging = false
+    private var animateNext = true
+    private var skipNextResume = false
+    private var iconStyle = 0
+    private var backdrop: Backdrop? = null
+    private var overlay: View? = null
+    private var folderTitle: EditText? = null
+    private var folderTitleId: String? = null
+    private var pager: PagerScroll? = null
+    private var dots: PageDots? = null
+    private var currentPage = 0
+    private var pageCount = 1
+    private var pageStarts = IntArray(0)
+    private var pageSizes = IntArray(0)
+    private var downX = 0f
+    private var downY = 0f
+    private val apps = mutableListOf<LaunchApp>()
+    private val dockPackages = linkedSetOf<String>()
+    private val items = mutableListOf<String>()
+    private val hidden = linkedSetOf<String>()
+    private val jiggles = mutableListOf<ObjectAnimator>()
+    private val edgeHandler = Handler(Looper.getMainLooper())
+    private var wallpaperKey: String? = null
+    private var wallpaperDrawable: Drawable? = null
+    private var backdropBitmap: Bitmap? = null
+    private val prefs get() = getPreferences(MODE_PRIVATE)
+    private val pickWidgetRequest = 4101
+    private val bindWidgetRequest = 4102
+    private val configureWidgetRequest = 4103
+    private val shizukuPermissionRequest = 7401
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == shizukuPermissionRequest) {
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            runOnUiThread {
+                Toast.makeText(this, if (granted) "Shizuku permission granted" else "Shizuku permission denied", Toast.LENGTH_LONG).show()
+                showPrivilegeInfo()
+            }
+        }
+    }
+    private lateinit var widgetHost: AppWidgetHost
+    private lateinit var widgetManager: AppWidgetManager
+    private var widgetContainer: LinearLayout? = null
+    private val widgetIds = mutableListOf<Int>()
+
+    private data class LaunchApp(val label: String, val packageName: String, val icon: Drawable, val category: Int)
+    private class Act(val label: String, val destructive: Boolean = false, val run: () -> Unit)
+    private class Folder(val id: String, val name: String, val pkgs: List<String>)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        widgetManager = AppWidgetManager.getInstance(this)
+        widgetHost = AppWidgetHost(this, HOST_ID)
+        widgetIds.addAll(prefs.getString(KEY_WIDGETS, "").orEmpty()
+            .split(",").mapNotNull { it.toIntOrNull() })
+        unit = computeUnit()
+        loadApps()
+        skipNextResume = true
+        showHome()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // Home button pressed while we are already the launcher: go back to the first page.
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            editMode = false
+            drawerOpen = false
+            currentPage = 0
+            dismissOverlayQuiet()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        wallpaperKey = null
+        if (::widgetHost.isInitialized) try { widgetHost.startListening() } catch (_: Exception) { }
+    }
+
+    override fun onStop() {
+        stopJiggle()
+        if (::widgetHost.isInitialized) try { widgetHost.stopListening() } catch (_: Exception) { }
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (skipNextResume) { skipNextResume = false; return }
+        if (::root.isInitialized) {
+            loadApps()
+            if (!drawerOpen) showHome()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            overlay != null -> dismissOverlay()
+            drawerOpen -> showHome()
+            editMode -> { editMode = false; showHome() }
+            else -> pager?.let { if (currentPage != 0) it.goTo(0) }
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; dragging = false }
+            MotionEvent.ACTION_UP -> {
+                val dy = ev.rawY - downY
+                val dx = ev.rawX - downX
+                // Swipe down on the home screen opens Search, as on iOS.
+                if (!editMode && !dragging && overlay == null && !drawerOpen && currentPage < pageCount - 1 &&
+                    dy > pt(110) && dy > abs(dx) * 2f && downY < resources.displayMetrics.heightPixels * 0.65f) {
+                    showDrawer()
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    // ------------------------------------------------------------------ data
+
+    private fun isFolder(s: String) = s.startsWith("F|")
+    private fun parseFolder(s: String): Folder {
+        val p = s.split("|")
+        return Folder(p[1], p[2], p.getOrElse(3) { "" }.split(",").filter { it.isNotBlank() })
+    }
+    private fun folderString(id: String, name: String, pkgs: List<String>) =
+        "F|$id|${name.replace("|", " ").replace("\n", " ")}|${pkgs.joinToString(",")}"
+    private fun keyOf(s: String) = if (isFolder(s)) "F|" + s.split("|")[1] else s
+    private fun indexOfKey(key: String) = items.indexOfFirst { keyOf(it) == key }
+    private fun appOf(pkg: String) = apps.firstOrNull { it.packageName == pkg }
+
+    private fun saveItems() {
+        prefs.edit().putString(KEY_HOME_ITEMS, items.joinToString("\n"))
+            .putString(KEY_HIDDEN, hidden.joinToString("\n")).apply()
+    }
+
+    private fun saveDock() {
+        prefs.edit().putString(KEY_DOCK, dockPackages.joinToString("\n")).apply()
+    }
+
+    private fun refresh() {
+        edgeHandler.post { animateNext = false; showHome() }
+    }
+
+    private fun defaultDock(): List<String> {
+        val installed = apps.map { it.packageName }.toSet()
+        val intents = listOf(
+            Intent(Intent.ACTION_DIAL, Uri.parse("tel:")),
+            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MESSAGING),
+            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER),
+            Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+        )
+        val out = linkedSetOf<String>()
+        for (i in intents) {
+            val pkg = try {
+                packageManager.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+            } catch (_: Exception) { null }
+            if (pkg != null && pkg in installed) out.add(pkg)
+        }
+        for (a in apps) {
+            if (out.size >= 4) break
+            out.add(a.packageName)
+        }
+        return out.take(4)
+    }
+
+    private fun loadApps() {
+        apps.clear()
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val matches = packageManager.queryIntentActivities(query, PackageManager.MATCH_ALL)
+        apps.addAll(matches.mapNotNull { info ->
+            val pkg = info.activityInfo.packageName
+            if (pkg == packageName) null else LaunchApp(
+                info.loadLabel(packageManager)?.toString() ?: pkg, pkg, info.loadIcon(packageManager),
+                info.activityInfo.applicationInfo.category
+            )
+        }.distinctBy { it.packageName }.sortedBy { it.label.lowercase() })
+
+        val installed = apps.map { it.packageName }.toSet()
+        hidden.clear()
+        hidden.addAll(prefs.getString(KEY_HIDDEN, "").orEmpty().split("\n").filter { it.isNotBlank() })
+
+        dockPackages.clear()
+        if (prefs.contains(KEY_DOCK)) {
+            dockPackages.addAll(prefs.getString(KEY_DOCK, "").orEmpty().split("\n").filter { it in installed }.take(4))
+        } else {
+            dockPackages.addAll(defaultDock())
+            saveDock()
+        }
+
+        // Migrates the 0.9 "home_order" list the first time.
+        val stored = prefs.getString(KEY_HOME_ITEMS, null) ?: prefs.getString(KEY_HOME_ORDER, "").orEmpty()
+        items.clear()
+        val seen = hashSetOf<String>()
+        for (line in stored.split("\n")) {
+            if (line.isBlank()) continue
+            if (isFolder(line)) {
+                val f = parseFolder(line)
+                val pk = f.pkgs.filter { it in installed && it !in dockPackages && seen.add(it) }
+                if (pk.size >= 2) items.add(folderString(f.id, f.name, pk)) else items.addAll(pk)
+            } else if (line in installed && line !in dockPackages && seen.add(line)) {
+                items.add(line)
+            }
+        }
+        for (a in apps) {
+            if (a.packageName !in seen && a.packageName !in dockPackages && a.packageName !in hidden) {
+                items.add(a.packageName)
+                seen.add(a.packageName)
+            }
+        }
+        saveItems()
+    }
+
+    private fun isOnHome(pkg: String): Boolean =
+        pkg in dockPackages || items.any { if (isFolder(it)) pkg in parseFolder(it).pkgs else it == pkg }
+
+    private fun dropOnItem(from: String, target: String, center: Boolean) {
+        dragging = false
+        val fi = indexOfKey(from)
+        val ti = indexOfKey(target)
+        if (fi < 0 || ti < 0 || fi == ti) return
+        val fromItem = items[fi]
+        val targetItem = items[ti]
+        if (center && !isFolder(fromItem)) {
+            if (isFolder(targetItem)) {
+                val f = parseFolder(targetItem)
+                items[ti] = folderString(f.id, f.name, f.pkgs + fromItem)
+            } else {
+                items[ti] = folderString(System.currentTimeMillis().toString(36), "Folder", listOf(targetItem, fromItem))
+            }
+            items.removeAt(fi)
+        } else {
+            val moved = items.removeAt(fi)
+            items.add(ti.coerceAtMost(items.size), moved)
+        }
+        saveItems()
+        refresh()
+    }
+
+    private fun dropOnPage(from: String, page: Int) {
+        dragging = false
+        val f = indexOfKey(from)
+        if (f < 0 || page !in pageStarts.indices) return
+        val start = pageStarts[page]
+        val count = pageSizes[page]
+        val moved = items.removeAt(f)
+        val startAfter = if (f < start) start - 1 else start
+        val countAfter = if (f >= start && f < start + count) count - 1 else count
+        items.add((startAfter + countAfter).coerceIn(0, items.size), moved)
+        saveItems()
+        refresh()
+    }
+
+    private fun removeFromScreen(pkg: String, ctx: Int) {
+        if (ctx == CTX_DOCK) { dockPackages.remove(pkg); saveDock() } else items.remove(pkg)
+        hidden.add(pkg)
+        saveItems()
+        refresh()
+    }
+
+    private fun addToHome(pkg: String) {
+        hidden.remove(pkg)
+        if (!isOnHome(pkg)) items.add(pkg)
+        saveItems()
+        Toast.makeText(this, "Added to Home Screen", Toast.LENGTH_SHORT).show()
+        refresh()
+    }
+
+    private fun dissolveFolder(id: String) {
+        val i = indexOfKey("F|$id")
+        if (i < 0) return
+        val f = parseFolder(items[i])
+        items.removeAt(i)
+        items.addAll(i, f.pkgs)
+        saveItems()
+        dismissOverlay()
+        refresh()
+    }
+
+    private fun removeFromFolder(folderId: String, pkg: String) {
+        val i = indexOfKey("F|$folderId")
+        if (i < 0) return
+        val f = parseFolder(items[i])
+        val rest = f.pkgs - pkg
+        if (rest.size >= 2) {
+            items[i] = folderString(f.id, f.name, rest)
+        } else {
+            items.removeAt(i)
+            items.addAll(i, rest)
+        }
+        items.add(pkg)
+        saveItems()
+        dismissOverlay()
+        refresh()
+    }
+
+    private fun renameFolder(id: String, name: String) {
+        val i = indexOfKey("F|$id")
+        if (i < 0) return
+        val f = parseFolder(items[i])
+        if (f.name == name) return
+        items[i] = folderString(f.id, name, f.pkgs)
+        saveItems()
+        refresh()
+    }
+
+    private fun categoryName(app: LaunchApp): String = when (app.category) {
+        ApplicationInfo.CATEGORY_SOCIAL -> "Social"
+        ApplicationInfo.CATEGORY_GAME -> "Games"
+        ApplicationInfo.CATEGORY_AUDIO, ApplicationInfo.CATEGORY_VIDEO -> "Entertainment"
+        ApplicationInfo.CATEGORY_IMAGE -> "Creativity"
+        ApplicationInfo.CATEGORY_MAPS -> "Travel"
+        ApplicationInfo.CATEGORY_NEWS -> "Information & Reading"
+        ApplicationInfo.CATEGORY_PRODUCTIVITY -> "Productivity"
+        else -> "Utilities"
+    }
+
+    // ------------------------------------------------------------------ glass + wallpaper
+
+    private fun wallpaperKeyNow() = "${prefs.getString(KEY_CUSTOM_WALLPAPER, "")}|${prefs.getInt(KEY_WALLPAPER, -1)}"
+
+    private fun currentWallpaper(): Drawable {
+        val key = wallpaperKeyNow()
+        val cached = wallpaperDrawable
+        if (cached != null && key == wallpaperKey) return cached
+        val d = decodeWallpaper()
+        wallpaperDrawable = d
+        wallpaperKey = key
+        backdropBitmap = null
+        return d
+    }
+
+    private fun addWallpaperBackground(target: FrameLayout) {
+        val image = ImageView(this).apply {
+            setImageDrawable(currentWallpaper())
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Launcher wallpaper"
+        }
+        val blur = prefs.getInt(KEY_WALLPAPER_BLUR, 14)
+        val performanceMode = prefs.getBoolean(KEY_PERFORMANCE, false)
+        if (android.os.Build.VERSION.SDK_INT >= 31 && blur > 0 && !performanceMode) {
+            image.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            image.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
+                blur.toFloat().coerceAtMost(24f), blur.toFloat().coerceAtMost(24f),
+                android.graphics.Shader.TileMode.CLAMP
+            ))
+        }
+        target.addView(image, FrameLayout.LayoutParams(-1, -1))
+        val dm = resources.displayMetrics
+        val bmp = backdropBitmap ?: GlassKit.buildBackdrop(currentWallpaper(), dm.widthPixels, dm.heightPixels)
+            .also { backdropBitmap = it }
+        backdrop = Backdrop(bmp, target)
+    }
+
+    private fun glassSurface(defaultOpacity: Float, radius: Float, opacityKey: String? = null, squircle: Boolean = false): Drawable {
+        val material = prefs.getInt(KEY_MATERIAL, 0)
+        val materialAlpha = when (material) { 1 -> 0.42f; 2 -> 0.12f; else -> defaultOpacity }
+        val selectedAlpha = if (opacityKey != null) prefs.getInt(opacityKey, (defaultOpacity * 100).toInt())
+            else prefs.getInt(KEY_GLASS_ALPHA, (materialAlpha * 100).toInt())
+        val alpha = selectedAlpha.coerceIn(5, 60) / 100f
+        val tint = when (prefs.getInt(KEY_TINT, 0)) {
+            1 -> intArrayOf(242, 246, 255)
+            2 -> intArrayOf(218, 204, 255)
+            3 -> intArrayOf(255, 216, 235)
+            4 -> intArrayOf(204, 255, 239)
+            5 -> intArrayOf(255, 246, 230)
+            else -> intArrayOf(220, 237, 255)
+        }
+        val perf = prefs.getBoolean(KEY_PERFORMANCE, false)
+        return GlassDrawable(
+            backdrop, radius, squircle, prefs.getInt(KEY_LIQUID, 45) / 100f, tint, alpha,
+            prefs.getBoolean(KEY_REFLECTIONS, true) && !perf, prefs.getBoolean(KEY_EDGES, true),
+            resources.displayMetrics.density
+        )
+    }
+
+    private fun iconSizePx(): Int {
+        val cols = prefs.getInt(KEY_COLUMNS, 4).coerceIn(4, 5)
+        val wanted = pt(60f) * prefs.getInt(KEY_ICON_SIZE, 60).coerceIn(44, 70) / 60
+        return wanted.coerceAtMost(pt(360f / cols) - pt(10f))
+    }
+
+    // ---- iOS-point metrics: one reference screen (390 x 844 pt) scaled to the real display.
+    private var unit = 1f
+    private var insetTop = 0
+    private var insetBottom = 0
+
+    private fun pt(v: Float): Int = (v * unit + 0.5f).toInt()
+    private fun pt(v: Int): Int = pt(v.toFloat())
+    private fun TextView.px(sizePt: Float) { setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, sizePt * unit) }
+
+    private fun screenSize(): Pair<Int, Int> {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val b = windowManager.currentWindowMetrics.bounds
+            return Pair(b.width(), b.height())
+        }
+        val dm = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels, dm.heightPixels)
+    }
+
+    /** Pixels per iOS point. The smaller axis wins, so the whole layout always fits. */
+    private fun computeUnit(): Float {
+        val (w, h) = screenSize()
+        return minOf(w / 390f, h / 844f).coerceAtLeast(0.5f)
+    }
+
+    private fun safeTop() = if (insetTop > 0) insetTop else statusBarHeight()
+    private fun safeBottom() = if (insetBottom > 0) insetBottom else navBarHeight()
+
+    @Suppress("DEPRECATION")
+    private fun onInsets(insets: android.view.WindowInsets, rebuild: Boolean) {
+        // System bars only: the keyboard must never count, or opening it would rebuild the screen.
+        val t: Int
+        val b: Int
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val bars = insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+            )
+            t = bars.top
+            b = bars.bottom
+        } else {
+            t = maxOf(insets.stableInsetTop, insets.displayCutout?.safeInsetTop ?: 0)
+            b = insets.stableInsetBottom
+        }
+        if (t != insetTop || b != insetBottom) {
+            insetTop = t
+            insetBottom = b
+            if (rebuild && !drawerOpen) refresh()
+        }
+    }
+
+    private fun statusBarHeight(): Int {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else pt(28)
+    }
+
+    private fun navBarHeight(): Int = try {
+        val modeId = resources.getIdentifier("config_navBarInteractionMode", "integer", "android")
+        val mode = if (modeId > 0) resources.getInteger(modeId) else 0
+        if (mode == 2) pt(14) else {
+            val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (id > 0) resources.getDimensionPixelSize(id) else pt(24)
+        }
+    } catch (_: Exception) { pt(24) }
+
+    private fun hideKeyboard(v: View) {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(v.windowToken, 0)
+    }
+
+    // ------------------------------------------------------------------ home screen
+
+    private fun showHome() {
+        stopJiggle()
+        dismissOverlayQuiet()
+        drawerOpen = false
+        iconStyle = prefs.getInt(KEY_ICON_STYLE, 0)
+        unit = computeUnit()
+        root = FrameLayout(this)
+        addWallpaperBackground(root)
+        root.setOnApplyWindowInsetsListener { _, insets -> onInsets(insets, true); insets }
+        root.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.argb(40, 5, 8, 22), Color.argb(prefs.getInt(KEY_WALLPAPER_DIM, 14) * 255 / 100, 5, 8, 22), Color.argb(96, 4, 6, 18))
+            )
+        }, FrameLayout.LayoutParams(-1, -1))
+
+        // Everything below is laid out in iOS points (reference screen 390 x 844) and scaled by [unit],
+        // so every phone, size and density gets the same proportions and the same grid positions.
+        val (screenW, screenH) = screenSize()
+        val topInset = safeTop()
+        val bottomInset = safeBottom()
+        val cols = prefs.getInt(KEY_COLUMNS, 4).coerceIn(4, 5)
+        val cellW = pt(360f / cols)
+        val gridW = cellW * cols
+        val sidePad = (screenW - gridW) / 2
+        val iconPx = iconSizePx()
+        val rowPitch = pt(97f)
+        val widgetCount = widgetIds.size.coerceAtMost(2)
+        val widgetsH = widgetCount * pt(171f)
+        val dockH = pt(94f)
+        val dockBottom = maxOf(bottomInset, pt(21f))
+        val dotsH = pt(18f)
+        val pillH = pt(32f)
+        val gridTop = topInset + pt(24f)
+        val bottomStack = dotsH + pillH + pt(12f) + dockH + dockBottom
+        val pagerH = screenH - gridTop - bottomStack
+        val rowsFull = (pagerH / rowPitch).coerceIn(1, 6)
+        val rows0 = ((pagerH - widgetsH) / rowPitch).coerceIn(1, rowsFull)
+        val cap0 = cols * rows0
+        val capN = cols * rowsFull
+
+        val starts = mutableListOf<Int>()
+        val sizes = mutableListOf<Int>()
+        var idx = 0
+        do {
+            val cap = if (starts.isEmpty()) cap0 else capN
+            val take = minOf(cap, items.size - idx)
+            starts.add(idx); sizes.add(take); idx += take
+        } while (idx < items.size)
+        if (editMode && sizes.last() > 0) { starts.add(items.size); sizes.add(0) }
+        pageStarts = starts.toIntArray()
+        pageSizes = sizes.toIntArray()
+        pageCount = starts.size + 1
+        currentPage = currentPage.coerceIn(0, pageCount - 1)
+
+        val pageDots = PageDots(this).apply { count = pageCount; position = currentPage.toFloat() }
+        dots = pageDots
+        val ps = PagerScroll(this) { pos -> pageDots.position = pos; currentPage = Math.round(pos) }
+        ps.pageWidth = screenW
+        pager = ps
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (p in starts.indices) row.addView(buildHomePage(p, cols, rowPitch, widgetsH, widgetCount, cellW, sidePad), LinearLayout.LayoutParams(screenW, -1))
+        row.addView(buildLibraryPage(screenW, gridW), LinearLayout.LayoutParams(screenW, -1))
+        ps.addView(row, ViewGroup.LayoutParams(-2, -1))
+        ps.post { ps.scrollTo(currentPage * screenW, 0) }
+
+        val searchPill = TextView(this).apply {
+            text = "Search"
+            px(14f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            compoundDrawablePadding = pt(6f)
+            val mag = resources.getDrawable(android.R.drawable.ic_menu_search, theme).mutate()
+            mag.setTint(Color.WHITE)
+            mag.setBounds(0, 0, pt(15f), pt(15f))
+            setCompoundDrawables(mag, null, null, null)
+            setPadding(pt(24f), 0, pt(26f), 0)
+            background = glassSurface(0.20f, pt(16f).toFloat())
+            setOnClickListener { showDrawer() }
+        }
+
+        val dockMargin = pt(8f)
+        val dock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            clipChildren = false
+            // Padding makes the dock icons sit exactly under the home-screen grid columns.
+            setPadding((sidePad - dockMargin).coerceAtLeast(0), 0, (sidePad - dockMargin).coerceAtLeast(0), 0)
+            background = glassSurface(0.36f, pt(36f).toFloat(), KEY_DOCK_ALPHA)
+        }
+        dockPackages.mapNotNull { appOf(it) }.forEach { app ->
+            dock.addView(appCell(app, true, CTX_DOCK), LinearLayout.LayoutParams(0, -2, 1f))
+        }
+
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(ps, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = gridTop })
+        content.addView(pageDots, LinearLayout.LayoutParams(-1, dotsH))
+        content.addView(searchPill, LinearLayout.LayoutParams(-2, pillH).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = pt(12f)
+        })
+        content.addView(dock, LinearLayout.LayoutParams(-1, dockH).apply { setMargins(dockMargin, 0, dockMargin, dockBottom) })
+        root.addView(content, FrameLayout.LayoutParams(-1, -1))
+        if (editMode) addEditBar()
+        setContentView(root)
+        if (animateNext && !editMode) animateIn(content)
+        animateNext = true
+    }
+
+    private fun buildHomePage(page: Int, cols: Int, rowH: Int, widgetsH: Int, widgetCount: Int, cellW: Int, sidePad: Int): View {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            setPadding(sidePad, 0, sidePad, 0)
+            isLongClickable = true
+            setOnLongClickListener {
+                if (!editMode) {
+                    it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    editMode = true
+                    showHome()
+                }
+                true
+            }
+        }
+        if (editMode) container.setOnDragListener { _, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DROP -> {
+                    (event.localState as? String)?.let { dropOnPage(it, page) }
+                    true
+                }
+                else -> true
+            }
+        }
+        if (page == 0 && widgetCount > 0) {
+            val wc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+            widgetContainer = wc
+            renderHomeWidgets()
+            container.addView(wc, LinearLayout.LayoutParams(-1, widgetsH))
+        } else if (page == 0) {
+            widgetContainer = null
+        }
+        val grid = GridLayout(this).apply { columnCount = cols; clipChildren = false }
+        val start = pageStarts[page]
+        for (i in 0 until pageSizes[page]) {
+            val item = items[start + i]
+            val cell = if (isFolder(item)) folderCell(item) else appOf(item)?.let { appCell(it, false, CTX_HOME) } ?: View(this)
+            grid.addView(cell, GridLayout.LayoutParams().apply {
+                width = cellW
+                height = rowH
+                columnSpec = GridLayout.spec(i % cols)
+                rowSpec = GridLayout.spec(i / cols)
+            })
+        }
+        container.addView(grid, LinearLayout.LayoutParams(-1, -2))
+        return container
+    }
+
+    private fun buildLibraryPage(screenW: Int, gridW: Int): View {
+        val density = resources.displayMetrics.density
+        val side = (screenW - gridW) / 2
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(side, 0, side, 0)
+        }
+        page.addView(TextView(this).apply {
+            text = "App Library"
+            px(15f)
+            setTextColor(Color.argb(220, 255, 255, 255))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pt(16), 0, pt(16), 0)
+            background = glassSurface(0.22f, pt(22).toFloat())
+            setOnClickListener { showDrawer() }
+        }, LinearLayout.LayoutParams(-1, pt(44)).apply { bottomMargin = pt(14) })
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER }
+        val grid = GridLayout(this).apply { columnCount = 2 }
+        val gap = pt(14f)
+        val tileSize = (gridW - gap) / 2
+        val groups = apps.groupBy { categoryName(it) }
+        val order = listOf("Social", "Entertainment", "Productivity", "Utilities", "Creativity", "Games", "Travel", "Information & Reading")
+        val names = order.filter { it in groups } + groups.keys.filter { it !in order }
+        names.forEachIndexed { i, name ->
+            val list = groups.getValue(name).sortedBy { it.label.lowercase() }
+            val first = if (list.size <= 4) list else list.take(3)
+            val rest = if (list.size <= 4) emptyList() else list.drop(3)
+            val tile = LibraryTile(
+                this,
+                first.map { IconDrawable(it.icon, iconStyle, backdrop, density) },
+                rest.take(4).map { IconDrawable(it.icon, 0, null, density) },
+                glassSurface(0.22f, pt(26).toFloat(), null, false)
+            ) { v, slot ->
+                if (slot in first.indices) openApp(first[slot], v)
+                else showFolderOverlay(name, list.map { it.packageName }, null)
+            }
+            val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            cell.addView(tile, LinearLayout.LayoutParams(tileSize, tileSize))
+            cell.addView(TextView(this).apply {
+                text = name
+                px(12f)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setShadowLayer(3f, 0f, 1f, Color.argb(120, 0, 0, 0))
+            }, LinearLayout.LayoutParams(tileSize, pt(26)))
+            grid.addView(cell, GridLayout.LayoutParams().apply {
+                width = tileSize
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+                setMargins(0, 0, if (i % 2 == 0) gap else 0, pt(8))
+            })
+        }
+        scroll.addView(grid)
+        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        return page
+    }
+
+    // ------------------------------------------------------------------ cells
+
+    private fun appCell(app: LaunchApp, dock: Boolean, ctx: Int = CTX_LIBRARY, folderId: String? = null): View {
+        val iconPx = iconSizePx()
+        val iconView = View(this).apply {
+            background = IconDrawable(app.icon, iconStyle, backdrop, resources.displayMetrics.density)
+            contentDescription = app.label
+        }
+        val showLabel = !dock && prefs.getBoolean(KEY_LABELS, true)
+        val editable = editMode && (ctx == CTX_HOME || ctx == CTX_DOCK)
+        return buildCell(
+            iconView, if (showLabel) app.label else null, iconPx, editable,
+            if (ctx == CTX_HOME) app.packageName else null,
+            { openApp(app, iconView) },
+            { appMenu(app, iconView, ctx, folderId) },
+            if (editable) ({ removeFromScreen(app.packageName, ctx) }) else null
+        )
+    }
+
+    private fun folderCell(raw: String): View {
+        val f = parseFolder(raw)
+        val density = resources.displayMetrics.density
+        val minis = f.pkgs.take(9).mapNotNull { appOf(it) }.map { IconDrawable(it.icon, 0, null, density) }
+        val preview = FolderPreview(this, minis, glassSurface(0.22f, 0f, null, true))
+        preview.contentDescription = f.name
+        return buildCell(
+            preview, if (prefs.getBoolean(KEY_LABELS, true)) f.name else null, iconSizePx(), editMode, "F|" + f.id,
+            { showFolderOverlay(f.name, f.pkgs, f.id) },
+            {
+                showMenu(preview, listOf(
+                    Act("Rename") { showFolderOverlay(f.name, f.pkgs, f.id) },
+                    Act("Edit Home Screen") { editMode = true; showHome() },
+                    Act("Delete Folder", true) { dissolveFolder(f.id) }
+                ))
+            },
+            if (editMode) ({ dissolveFolder(f.id) }) else null
+        )
+    }
+
+    private fun buildCell(
+        iconView: View, label: String?, iconPx: Int, editable: Boolean, dragKey: String?,
+        onClick: () -> Unit, onMenu: () -> Unit, onRemove: (() -> Unit)?
+    ): View {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
+            clipChildren = false
+            setPadding(0, 0, 0, 0)
+        }
+        val frame = FrameLayout(this).apply { clipChildren = false }
+        frame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
+        if (editable && onRemove != null) {
+            val badge = TextView(this).apply {
+                text = "\u2212"
+                px(15f)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.argb(240, 112, 112, 120)) }
+                setOnClickListener { onRemove() }
+            }
+            frame.addView(badge, FrameLayout.LayoutParams(pt(22), pt(22), Gravity.TOP or Gravity.START).apply { setMargins(-pt(4), -pt(4), 0, 0) })
+        }
+        cell.addView(frame, LinearLayout.LayoutParams(iconPx, iconPx))
+        if (label != null) {
+            cell.addView(TextView(this).apply {
+                text = label
+                px(11f)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setShadowLayer(3f, 0f, 1f, Color.argb(130, 0, 0, 0))
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = pt(5) })
+        }
+        cell.setOnClickListener { if (!editMode) onClick() }
+        if (editable && dragKey != null) {
+            attachDrag(cell, dragKey)
+        } else {
+            cell.setOnLongClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onMenu()
+                true
+            }
+        }
+        if (editable) startJiggle(cell)
+        return cell
+    }
+
+    private fun attachDrag(cell: View, key: String) {
+        var sx = 0f
+        var sy = 0f
+        cell.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    sx = e.rawX; sy = e.rawY
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                MotionEvent.ACTION_MOVE -> if (!dragging && hypot(e.rawX - sx, e.rawY - sy) > pt(9)) {
+                    dragging = true
+                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    v.startDragAndDrop(ClipData.newPlainText("item", key), View.DragShadowBuilder(v), key, 0)
+                }
+            }
+            false
+        }
+        cell.setOnDragListener { target, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DRAG_ENTERED -> { target.animate().scaleX(1.07f).scaleY(1.07f).setDuration(90).start(); true }
+                DragEvent.ACTION_DRAG_EXITED -> { target.animate().scaleX(1f).scaleY(1f).setDuration(90).start(); true }
+                DragEvent.ACTION_DROP -> {
+                    target.scaleX = 1f
+                    target.scaleY = 1f
+                    val from = event.localState as? String
+                    if (from != null && from != key) {
+                        val center = event.x > target.width * 0.28f && event.x < target.width * 0.72f
+                        dropOnItem(from, key, center)
+                    }
+                    true
+                }
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    target.scaleX = 1f
+                    target.scaleY = 1f
+                    dragging = false
+                    edgeHandler.removeCallbacksAndMessages(null)
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    private fun startJiggle(v: View) {
+        if (prefs.getBoolean(KEY_PERFORMANCE, false)) return
+        val a = ObjectAnimator.ofFloat(v, View.ROTATION, -1.8f, 1.8f).apply {
+            duration = 105L + (Math.random() * 35).toLong()
+            repeatCount = ObjectAnimator.INFINITE
+            repeatMode = ObjectAnimator.REVERSE
+            startDelay = (Math.random() * 90).toLong()
+        }
+        a.start()
+        jiggles.add(a)
+    }
+
+    private fun stopJiggle() {
+        jiggles.forEach { it.cancel() }
+        jiggles.clear()
+    }
+
+    // ------------------------------------------------------------------ edit mode
+
+    private fun addEditBar() {
+        val top = safeTop() + pt(6f)
+        val plus = TextView(this).apply {
+            text = "+"
+            px(22f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = glassSurface(0.30f, pt(18).toFloat())
+            setOnClickListener {
+                showMenu(it, listOf(
+                    Act("Add Widget") { pickWidget() },
+                    Act("Wallpaper") { showWallpaperPicker() },
+                    Act("Launcher Settings") { showSettings() },
+                    Act("Quick Settings Shortcuts") { showQuickPanel() },
+                    Act("Root / Shizuku") { showPrivilegeInfo() }
+                ))
+            }
+        }
+        val done = TextView(this).apply {
+            text = "Done"
+            px(14f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = glassSurface(0.30f, pt(18).toFloat())
+            setOnClickListener { editMode = false; showHome() }
+        }
+        root.addView(plus, FrameLayout.LayoutParams(pt(36), pt(36), Gravity.TOP or Gravity.START).apply {
+            topMargin = top; leftMargin = pt(16)
+        })
+        root.addView(done, FrameLayout.LayoutParams(pt(64), pt(36), Gravity.TOP or Gravity.END).apply {
+            topMargin = top; rightMargin = pt(16)
+        })
+        root.addView(edgeFlipper(true), FrameLayout.LayoutParams(pt(24), -1, Gravity.START))
+        root.addView(edgeFlipper(false), FrameLayout.LayoutParams(pt(24), -1, Gravity.END))
+    }
+
+    /** Invisible strips at the screen edges: hold an icon on one to flip pages while dragging. */
+    private fun edgeFlipper(left: Boolean): View = View(this).apply {
+        setOnDragListener { _, e ->
+            when (e.action) {
+                DragEvent.ACTION_DRAG_ENTERED -> flipEdge(left)
+                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED, DragEvent.ACTION_DROP ->
+                    edgeHandler.removeCallbacksAndMessages(null)
+            }
+            true
+        }
+    }
+
+    private fun flipEdge(left: Boolean) {
+        edgeHandler.removeCallbacksAndMessages(null)
+        edgeHandler.postDelayed({
+            val p = pager
+            if (p != null) {
+                p.goTo((currentPage + if (left) -1 else 1).coerceIn(0, pageCount - 1))
+                flipEdge(left)
+            }
+        }, 650)
+    }
+
+    // ------------------------------------------------------------------ overlays
+
+    private fun dismissOverlayQuiet() {
+        overlay = null
+        folderTitle = null
+        folderTitleId = null
+    }
+
+    private fun dismissOverlay() {
+        val v = overlay ?: return
+        val id = folderTitleId
+        val name = folderTitle?.text?.toString()?.trim()
+        hideKeyboard(v)
+        dismissOverlayQuiet()
+        root.removeView(v)
+        if (id != null && !name.isNullOrBlank()) renameFolder(id, name)
+    }
+
+    private fun showMenu(anchor: View?, entries: List<Act>) {
+        dismissOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(70, 0, 0, 0))
+            setOnClickListener { dismissOverlay() }
+        }
+        val menu = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassSurface(0.34f, pt(18).toFloat())
+            setPadding(0, pt(4), 0, pt(4))
+            isClickable = true
+        }
+        entries.forEachIndexed { i, act ->
+            menu.addView(TextView(this).apply {
+                text = act.label
+                px(16f)
+                setTextColor(if (act.destructive) Color.rgb(255, 105, 97) else Color.WHITE)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(pt(18), 0, pt(18), 0)
+                setOnClickListener { dismissOverlay(); act.run() }
+            }, LinearLayout.LayoutParams(-1, pt(46)))
+            if (i < entries.lastIndex) {
+                menu.addView(View(this).apply { setBackgroundColor(Color.argb(40, 255, 255, 255)) }, LinearLayout.LayoutParams(-1, 1))
+            }
+        }
+        val w = pt(236)
+        val lp = FrameLayout.LayoutParams(w, -2)
+        val dm = resources.displayMetrics
+        if (anchor != null) {
+            val loc = IntArray(2)
+            anchor.getLocationInWindow(loc)
+            val estH = entries.size * pt(46) + pt(8)
+            val x = (loc[0] + anchor.width / 2 - w / 2).coerceIn(pt(12), dm.widthPixels - w - pt(12))
+            var y = loc[1] + anchor.height + pt(8)
+            if (y + estH > dm.heightPixels - pt(24)) y = loc[1] - estH - pt(8)
+            lp.leftMargin = x
+            lp.topMargin = y.coerceAtLeast(pt(24))
+        } else {
+            lp.gravity = Gravity.CENTER
+        }
+        scrim.addView(menu, lp)
+        root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        menu.alpha = 0f
+        menu.scaleX = 0.9f
+        menu.scaleY = 0.9f
+        menu.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150).start()
+    }
+
+    private fun showFolderOverlay(title: String, pkgs: List<String>, folderId: String?) {
+        dismissOverlay()
+        val screenW = resources.displayMetrics.widthPixels
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(100, 0, 0, 0))
+            setOnClickListener { dismissOverlay() }
+        }
+        val panelW = minOf(screenW - pt(44), pt(340))
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassSurface(0.30f, pt(36).toFloat())
+            setPadding(pt(16), pt(14), pt(16), pt(18))
+            isClickable = true
+            isFocusableInTouchMode = true
+        }
+        val titleView = EditText(this).apply {
+            setText(title)
+            px(22f)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = null
+            setSingleLine(true)
+            isEnabled = folderId != null
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setOnEditorActionListener { v, _, _ -> v.clearFocus(); hideKeyboard(v); true }
+        }
+        panel.addView(titleView, LinearLayout.LayoutParams(-1, pt(48)))
+        val cellW = (panelW - pt(32)) / 3
+        val list = pkgs.mapNotNull { appOf(it) }
+        val grid = GridLayout(this).apply { columnCount = 3 }
+        list.forEach { app ->
+            grid.addView(appCell(app, false, if (folderId != null) CTX_FOLDER else CTX_LIBRARY, folderId),
+                GridLayout.LayoutParams().apply { width = cellW; height = pt(100) })
+        }
+        val gridH = minOf(((list.size + 2) / 3) * pt(100), pt(360))
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        scroll.addView(grid)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, gridH))
+        scrim.addView(panel, FrameLayout.LayoutParams(panelW, -2, Gravity.CENTER))
+        root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        folderTitle = if (folderId != null) titleView else null
+        folderTitleId = folderId
+        panel.requestFocus()
+        panel.alpha = 0f
+        panel.scaleX = 0.82f
+        panel.scaleY = 0.82f
+        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+    }
+
+    private fun appMenu(app: LaunchApp, anchor: View, ctx: Int, folderId: String?) {
+        val list = mutableListOf<Act>()
+        if (ctx == CTX_HOME || ctx == CTX_DOCK) list += Act("Edit Home Screen") { editMode = true; showHome() }
+        if (ctx == CTX_LIBRARY && !isOnHome(app.packageName)) list += Act("Add to Home Screen") { addToHome(app.packageName) }
+        if (ctx == CTX_FOLDER && folderId != null) list += Act("Remove from Folder") { removeFromFolder(folderId, app.packageName) }
+        if (ctx == CTX_DOCK) list += Act("Remove from Dock") {
+            dockPackages.remove(app.packageName); items.add(app.packageName); saveDock(); saveItems(); refresh()
+        }
+        if (ctx == CTX_HOME && dockPackages.size < 4) list += Act("Add to Dock") {
+            items.remove(app.packageName); dockPackages.add(app.packageName); saveDock(); saveItems(); refresh()
+        }
+        list += Act("App Info") { openAppInfo(app.packageName) }
+        if (ctx == CTX_HOME) list += Act("Remove from Home Screen", true) { removeFromScreen(app.packageName, CTX_HOME) }
+        list += Act("Uninstall", true) {
+            try { startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}"))) } catch (_: Exception) { }
+        }
+        showMenu(anchor, list)
+    }
+
+    private fun openAppInfo(pkg: String) {
+        try {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg")))
+        } catch (_: Exception) { }
+    }
+
+    private fun openApp(app: LaunchApp, from: View?) {
+        val launchIntent = packageManager.getLaunchIntentForPackage(app.packageName)
+        if (launchIntent == null) {
+            Toast.makeText(this, "Cannot launch ${app.label}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val options = if (from != null && !prefs.getBoolean(KEY_PERFORMANCE, false))
+                ActivityOptions.makeScaleUpAnimation(from, 0, 0, from.width, from.height).toBundle() else null
+            drawerOpen = false
+            startActivity(launchIntent, options)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Unable to open ${app.label}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ------------------------------------------------------------------ search
+
+    private fun showDrawer() {
+        stopJiggle()
+        dismissOverlayQuiet()
+        drawerOpen = true
+        editMode = false
+        unit = computeUnit()
+        root = FrameLayout(this)
+        addWallpaperBackground(root)
+        root.setOnApplyWindowInsetsListener { _, insets -> onInsets(insets, false); insets }
+        root.addView(View(this).apply { setBackgroundColor(Color.argb(150, 5, 8, 22)) }, FrameLayout.LayoutParams(-1, -1))
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pt(16f), safeTop() + pt(14f), pt(16f), safeBottom() + pt(8f))
+        }
+        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val search = EditText(this).apply {
+            hint = "Search"
+            setHintTextColor(Color.argb(170, 255, 255, 255))
+            setTextColor(Color.WHITE)
+            px(16f)
+            setSingleLine(true)
+            setPadding(pt(18), 0, pt(18), 0)
+            background = glassSurface(0.26f, pt(22).toFloat())
+        }
+        topRow.addView(search, LinearLayout.LayoutParams(0, pt(44), 1f))
+        topRow.addView(TextView(this).apply {
+            text = "Cancel"
+            px(15f)
+            setTextColor(Color.WHITE)
+            setPadding(pt(14), pt(10), pt(4), pt(10))
+            setOnClickListener { hideKeyboard(search); showHome() }
+        }, LinearLayout.LayoutParams(-2, -2))
+        content.addView(topRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = pt(14) })
+        val grid = GridLayout(this).apply { columnCount = 4 }
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        scroll.addView(grid)
+        content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        val cellW = (resources.displayMetrics.widthPixels - pt(32)) / 4
+        fun fill(q: String) {
+            grid.removeAllViews()
+            apps.filter { it.label.contains(q, ignoreCase = true) }.forEach { app ->
+                grid.addView(appCell(app, false, CTX_LIBRARY), GridLayout.LayoutParams().apply { width = cellW; height = pt(100) })
+            }
+        }
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { fill(s?.toString().orEmpty()) }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        fill("")
+        root.addView(content, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+        animateIn(content)
+        search.post {
+            search.requestFocus()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(search, 0)
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    private fun showSettings() {
+        val options = arrayOf(
+            "GLASS · Liquid Glass (Clear ↔ Tinted)", "GLASS · Material preset", "GLASS · Tint colour",
+            "GLASS · Transparency", "GLASS · Reflections & lens rim", "GLASS · Edge highlights",
+            "GLASS · Dock transparency", "WALLPAPER · Blur strength", "WALLPAPER · Dim overlay",
+            "WALLPAPER · Choose image", "HOME · Grid columns", "HOME · Icon style",
+            "HOME · Icon size", "HOME · Icon labels", "MOTION · Animations",
+            "PERFORMANCE · Performance mode", "ADVANCED · Root / Shizuku", "Reset all appearance settings"
+        )
+        android.app.AlertDialog.Builder(this)
+            .setTitle("LiquidOS · Customization")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showSlider("Liquid Glass  (0 = Clear, 100 = Tinted)", KEY_LIQUID, 0, 100, 45, "", true)
+                    1 -> chooseSetting("Glass material", arrayOf("Liquid Glass", "Soft Frost", "Clear Glass", "Classic"), KEY_MATERIAL, 0, intArrayOf(0, 1, 2, 3))
+                    2 -> chooseSetting("Glass tint", arrayOf("Ice blue", "Silver", "Violet", "Rose", "Mint", "Warm white"), KEY_TINT, 0, intArrayOf(0, 1, 2, 3, 4, 5))
+                    3 -> showSlider("Glass transparency", KEY_GLASS_ALPHA, 5, 60, 26, "%", true)
+                    4 -> toggleSetting("Reflections & lens rim", KEY_REFLECTIONS, true)
+                    5 -> toggleSetting("Edge highlights", KEY_EDGES, true)
+                    6 -> showSlider("Dock transparency", KEY_DOCK_ALPHA, 5, 60, 36, "%", true)
+                    7 -> showSlider("Wallpaper blur", KEY_WALLPAPER_BLUR, 0, 24, 14, "", true)
+                    8 -> showSlider("Wallpaper dim", KEY_WALLPAPER_DIM, 0, 60, 14, "%", true)
+                    9 -> showWallpaperPicker()
+                    10 -> chooseSetting("Grid columns", arrayOf("4 columns", "5 columns"), KEY_COLUMNS, 4, intArrayOf(4, 5))
+                    11 -> chooseSetting("Icon style", arrayOf("Default", "Clear glass", "Dark"), KEY_ICON_STYLE, 0, intArrayOf(0, 1, 2))
+                    12 -> showSlider("Icon size", KEY_ICON_SIZE, 44, 70, 60, " dp", true)
+                    13 -> toggleSetting("Icon labels", KEY_LABELS, true)
+                    14 -> toggleSetting("Animations", KEY_MOTION, true)
+                    15 -> toggleSetting("Performance mode", KEY_PERFORMANCE, false)
+                    16 -> showPrivilegeInfo()
+                    17 -> {
+                        prefs.edit().remove(KEY_LIQUID).remove(KEY_MATERIAL).remove(KEY_GLASS_ALPHA).remove(KEY_TINT)
+                            .remove(KEY_REFLECTIONS).remove(KEY_EDGES).remove(KEY_ICON_SIZE).remove(KEY_LABELS)
+                            .remove(KEY_WALLPAPER_BLUR).remove(KEY_PERFORMANCE).remove(KEY_MOTION).remove(KEY_DOCK_ALPHA)
+                            .remove(KEY_WALLPAPER_DIM).remove(KEY_COLUMNS).remove(KEY_ICON_STYLE).apply()
+                        showHome()
+                    }
+                }
+            }.setNegativeButton("Close", null).show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val id = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1) ?: -1
+        if (requestCode == wallpaperRequest && resultCode == RESULT_OK) {
+            data?.data?.let { uri ->
+                try {
+                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    getPreferences(MODE_PRIVATE).edit().putString(KEY_CUSTOM_WALLPAPER, uri.toString())
+                        .putInt(KEY_WALLPAPER, -2).apply()
+                    showHome()
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Could not use that image", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        when (requestCode) {
+            pickWidgetRequest -> {
+                if (resultCode == RESULT_OK && id != -1) {
+                    val info = widgetManager.getAppWidgetInfo(id)
+                    if (info != null && widgetManager.bindAppWidgetIdIfAllowed(id, info.provider)) {
+                        finishWidgetSetup(id, info)
+                    } else if (info != null) {
+                        val bind = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                        }
+                        startActivityForResult(bind, bindWidgetRequest)
+                    } else if (id != -1) widgetHost.deleteAppWidgetId(id)
+                }
+            }
+            bindWidgetRequest -> {
+                if (resultCode == RESULT_OK && id != -1) {
+                    widgetManager.getAppWidgetInfo(id)?.let { finishWidgetSetup(id, it) }
+                } else if (id != -1) widgetHost.deleteAppWidgetId(id)
+            }
+            configureWidgetRequest -> {
+                if (resultCode == RESULT_OK && id != -1) {
+                    widgetManager.getAppWidgetInfo(id)?.let { saveWidget(id); showHome() }
+                } else if (id != -1) removeWidget(id, false)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        super.onDestroy()
+    }
+
+    private fun actionChip(label: String, action: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        textSize = 12f
+        letterSpacing = 0.02f
+        setTextColor(Color.WHITE)
+        background = glassSurface(0.24f, dp(18).toFloat())
+        setOnClickListener { action() }
+    }
+
+    private fun pickWidget() {
+        val id = widgetHost.allocateAppWidgetId()
+        val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+        try { startActivityForResult(intent, pickWidgetRequest) }
+        catch (_: Exception) { widgetHost.deleteAppWidgetId(id); Toast.makeText(this, "No widget picker is available", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun finishWidgetSetup(id: Int, info: AppWidgetProviderInfo) {
+        if (info.configure != null) {
+            val configure = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                component = info.configure
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+            }
+            try { startActivityForResult(configure, configureWidgetRequest) }
+            catch (_: Exception) { saveWidget(id); showHome() }
+        } else {
+            saveWidget(id)
+            showHome()
+        }
+    }
+
+    private fun saveWidget(id: Int) {
+        if (id !in widgetIds) {
+            if (widgetIds.size >= 2) widgetHost.deleteAppWidgetId(widgetIds.removeAt(0))
+            widgetIds.add(id)
+        }
+        getPreferences(MODE_PRIVATE).edit().putString(KEY_WIDGETS, widgetIds.joinToString(",")).apply()
+    }
+
+    private fun removeWidget(id: Int, deleteId: Boolean = true) {
+        widgetIds.remove(id)
+        if (deleteId) widgetHost.deleteAppWidgetId(id)
+        getPreferences(MODE_PRIVATE).edit().putString(KEY_WIDGETS, widgetIds.joinToString(",")).apply()
+        showHome()
+    }
+
+    private fun renderHomeWidgets() {
+        val container = widgetContainer ?: return
+        container.removeAllViews()
+        widgetIds.takeLast(2).forEach { id ->
+            val info = widgetManager.getAppWidgetInfo(id)
+            if (info == null) {
+                widgetIds.remove(id)
+                return@forEach
+            }
+            try {
+                val hostView: AppWidgetHostView = widgetHost.createView(this, id, info)
+                hostView.setAppWidget(id, info)
+                val d = resources.displayMetrics.density
+                val wDp = (pt(360f) / d).toInt()
+                val hDp = (pt(155f) / d).toInt()
+                hostView.updateAppWidgetSize(Bundle(), wDp, hDp, wDp, hDp)
+                hostView.setPadding(dp(4), dp(4), dp(4), dp(4))
+                hostView.background = glassSurface(0.18f, pt(22f).toFloat())
+                hostView.setOnLongClickListener {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("Home widget")
+                        .setMessage("Remove this widget from the home screen?")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Remove") { _, _ -> removeWidget(id) }
+                        .show()
+                    true
+                }
+                container.addView(hostView, LinearLayout.LayoutParams(-1, pt(155f)).apply { bottomMargin = pt(16f) })
+            } catch (_: Exception) {
+                container.addView(actionChip("Widget unavailable · tap to remove") { removeWidget(id) },
+                    LinearLayout.LayoutParams(-1, dp(48)))
+            }
+        }
+    }
+
+    private fun showWallpaperPicker() {
+        val names = arrayOf("Aurora", "Ocean", "Violet glass", "Sunset", "Midnight", "Emerald", "Rose", "Choose photo…", "Use system wallpaper")
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Choose wallpaper")
+            .setItems(names) { _, which ->
+                if (which == 7) {
+                    val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    }
+                    try { startActivityForResult(pick, wallpaperRequest) } catch (_: Exception) {
+                        Toast.makeText(this, "Photo picker unavailable", Toast.LENGTH_SHORT).show()
+                    }
+                } else if (which == names.lastIndex) {
+                    getPreferences(MODE_PRIVATE).edit().putInt(KEY_WALLPAPER, -1).remove(KEY_CUSTOM_WALLPAPER).apply()
+                    try { startActivity(Intent(Intent.ACTION_SET_WALLPAPER)) } catch (_: Exception) { }
+                    showHome()
+                } else {
+                    getPreferences(MODE_PRIVATE).edit().putInt(KEY_WALLPAPER, which).remove(KEY_CUSTOM_WALLPAPER).apply()
+                    showHome()
+                }
+            }.show()
+    }
+
+    private fun showSlider(title: String, key: String, min: Int, max: Int, defaultValue: Int, suffix: String, refresh: Boolean) {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val initial = prefs.getInt(key, defaultValue).coerceIn(min, max)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(12), dp(22), dp(4))
+        }
+        val valueLabel = TextView(this).apply {
+            text = "$initial$suffix"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            // Dialogs use the light Material theme, so white text would be invisible here.
+            setTextColor(Color.rgb(32, 33, 36))
+        }
+        val slider = SeekBar(this).apply {
+            this.max = max - min
+            progress = initial - min
+        }
+        slider.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                valueLabel.text = "${progress + min}$suffix"
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        layout.addView(valueLabel)
+        layout.addView(slider)
+        android.app.AlertDialog.Builder(this).setTitle(title).setView(layout)
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Default") { _, _ -> prefs.edit().putInt(key, defaultValue).apply(); if (refresh) showHome() }
+            .setPositiveButton("Apply") { _, _ -> prefs.edit().putInt(key, slider.progress + min).apply(); if (refresh) showHome() }
+            .show()
+    }
+
+    private fun showQuickPanel() {
+        val labels = arrayOf("Wi-Fi & network", "Bluetooth", "Display & brightness", "Sound & vibration", "Battery", "Installed apps", "System settings", "Root / Shizuku access")
+        val intents = arrayOf(
+            android.provider.Settings.ACTION_WIFI_SETTINGS,
+            android.provider.Settings.ACTION_BLUETOOTH_SETTINGS,
+            android.provider.Settings.ACTION_DISPLAY_SETTINGS,
+            android.provider.Settings.ACTION_SOUND_SETTINGS,
+            android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS,
+            android.provider.Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS,
+            android.provider.Settings.ACTION_SETTINGS
+        )
+        android.app.AlertDialog.Builder(this).setTitle("LiquidOS · Quick panel")
+            .setItems(labels) { _, which ->
+                if (which == 7) showPrivilegeInfo()
+                else try { startActivity(Intent(intents[which])) }
+                catch (_: Exception) { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+            }.show()
+    }
+
+    private fun chooseSetting(title: String, labels: Array<String>, key: String, selectedDefault: Int, values: IntArray) {
+        val selected = getPreferences(MODE_PRIVATE).getInt(key, selectedDefault)
+        android.app.AlertDialog.Builder(this).setTitle(title)
+            .setSingleChoiceItems(labels, values.indexOf(selected).let { if (it < 0) selectedDefault else it }) { dialog, which ->
+                getPreferences(MODE_PRIVATE).edit().putInt(key, values[which]).apply()
+                dialog.dismiss(); showHome()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun toggleSetting(title: String, key: String, defaultValue: Boolean) {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val enabled = !prefs.getBoolean(key, defaultValue)
+        prefs.edit().putBoolean(key, enabled).apply()
+        Toast.makeText(this, "$title ${if (enabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+        showHome()
+    }
+
+    private fun showPrivilegeInfo() {
+        val shizukuState = try {
+            when {
+                !Shizuku.pingBinder() -> "Not running / binder unavailable"
+                Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> "Running · permission not granted"
+                Shizuku.getUid() == 0 -> "Authorized · ROOT identity"
+                Shizuku.getUid() == 2000 -> "Authorized · ADB shell identity"
+                else -> "Authorized · UID ${Shizuku.getUid()}"
+            }
+        } catch (_: Exception) { "Unavailable · install/start Shizuku" }
+
+        val message = "SHIZUKU / SUI\n$shizukuState\n\nROOT\nRoot access is checked separately. Tap Test root to trigger your installed root manager's own approval prompt. LiquidOS only runs the harmless identity check (id); it does not execute arbitrary commands.\n\nPermission is optional. The launcher, widgets, wallpaper and glass customization work without elevated access. Granting Shizuku does not automatically grant root: ADB shell and root have different privileges."
+        val builder = android.app.AlertDialog.Builder(this)
+            .setTitle("Advanced access")
+            .setMessage(message)
+            .setPositiveButton("Request Shizuku") { _, _ -> requestShizukuPermission() }
+            .setNegativeButton("Test root") { _, _ -> testRootAccess() }
+            .setNeutralButton("Open Shizuku") { _, _ -> openShizuku() }
+        builder.show()
+    }
+
+    private fun requestShizukuPermission() {
+        try {
+            if (!Shizuku.pingBinder()) {
+                Toast.makeText(this, "Start Shizuku or Sui first", Toast.LENGTH_LONG).show()
+                openShizuku()
+                return
+            }
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Shizuku permission is already granted", Toast.LENGTH_SHORT).show()
+                showPrivilegeInfo()
+                return
+            }
+            if (Shizuku.shouldShowRequestPermissionRationale()) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Shizuku permission")
+                    .setMessage("LiquidOS needs your approval before it can use Shizuku-backed features. You can deny this and continue using the normal launcher.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Request") { _, _ -> Shizuku.requestPermission(shizukuPermissionRequest) }
+                    .show()
+            } else {
+                Shizuku.requestPermission(shizukuPermissionRequest)
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Shizuku unavailable: ${e.message ?: "start the service first"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openShizuku() {
+        try {
+            val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+            if (launch != null) startActivity(launch)
+            else Toast.makeText(this, "Shizuku app is not installed", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not open Shizuku", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun testRootAccess() {
+        Toast.makeText(this, "Checking root… approve only if your root manager asks", Toast.LENGTH_LONG).show()
+        Thread {
+            val result = try {
+                val process = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
+                val finished = process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    "Root check timed out. No system changes were made."
+                } else {
+                    val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+                    val exit = process.exitValue()
+                    if (exit == 0 && output.contains("uid=0")) "Root available: $output"
+                    else "Root not granted: ${output.ifBlank { "su returned exit code $exit" }}"
+                }
+            } catch (e: Exception) {
+                "Root unavailable: ${e.message ?: "su not found or denied"}"
+            }
+            runOnUiThread {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Root access test")
+                    .setMessage(result + "\n\nThis test only checks the effective identity; it does not change system settings.")
+                    .setPositiveButton("OK", null).show()
+            }
+        }.start()
+    }
+
+    private fun decodeWallpaper(): Drawable {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val customUri = prefs.getString(KEY_CUSTOM_WALLPAPER, null)
+        if (customUri != null) {
+            try {
+                val uri = Uri.parse(customUri)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri).use { stream -> BitmapFactory.decodeStream(stream, null, bounds) }
+                val targetW = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+                val targetH = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= targetW && bounds.outHeight / (sample * 2) >= targetH) sample *= 2
+                val options = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1); inPreferredConfig = android.graphics.Bitmap.Config.RGB_565 }
+                contentResolver.openInputStream(uri).use { stream ->
+                    val bitmap = BitmapFactory.decodeStream(stream, null, options)
+                    if (bitmap != null) return BitmapDrawable(resources, bitmap).apply { setFilterBitmap(true) }
+                }
+            } catch (_: Exception) { }
+        }
+        val preset = prefs.getInt(KEY_WALLPAPER, -1)
+        if (preset >= 0) {
+            val palettes = arrayOf(
+                intArrayOf(Color.rgb(9, 27, 67), Color.rgb(25, 115, 130), Color.rgb(109, 76, 160)),
+                intArrayOf(Color.rgb(2, 35, 75), Color.rgb(0, 125, 160), Color.rgb(4, 12, 35)),
+                intArrayOf(Color.rgb(45, 20, 89), Color.rgb(119, 67, 160), Color.rgb(13, 20, 56)),
+                intArrayOf(Color.rgb(255, 130, 91), Color.rgb(135, 65, 130), Color.rgb(28, 27, 73)),
+                intArrayOf(Color.rgb(30, 42, 75), Color.rgb(11, 17, 40), Color.rgb(2, 5, 18)),
+                intArrayOf(Color.rgb(7, 72, 66), Color.rgb(30, 130, 112), Color.rgb(8, 24, 43)),
+                intArrayOf(Color.rgb(117, 42, 91), Color.rgb(194, 91, 125), Color.rgb(35, 25, 67))
+            )
+            val colors = palettes[preset.coerceIn(0, palettes.lastIndex)]
+            return android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR, colors
+            ).apply { gradientType = android.graphics.drawable.GradientDrawable.LINEAR_GRADIENT }
+        }
+        return try {
+            WallpaperManager.getInstance(this).drawable ?: fallbackWallpaper()
+        } catch (_: Exception) { fallbackWallpaper() }
+    }
+
+    private fun fallbackWallpaper(): Drawable = android.graphics.drawable.GradientDrawable(
+        android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+        intArrayOf(Color.rgb(49, 69, 112), Color.rgb(9, 13, 30))
+    )
+
+    private fun animateIn(view: View) {
+        val prefs = getPreferences(MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_MOTION, true) || prefs.getBoolean(KEY_PERFORMANCE, false)) {
+            view.alpha = 1f
+            view.translationY = 0f
+            return
+        }
+        view.alpha = 0f
+        view.translationY = dp(6).toFloat()
+        view.animate().alpha(1f).translationY(0f).setDuration(190L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    companion object {
+        private const val CTX_HOME = 0
+        private const val CTX_DOCK = 1
+        private const val CTX_FOLDER = 2
+        private const val CTX_LIBRARY = 3
+        private const val KEY_LIQUID = "liquid_intensity"
+        private const val KEY_ICON_STYLE = "icon_style"
+        private const val KEY_HOME_ITEMS = "home_items"
+        private const val KEY_HIDDEN = "hidden_packages"
+        private const val KEY_HOME_ORDER = "home_order"
+        private const val KEY_DOCK = "dock_packages"
+        private const val KEY_WIDGETS = "home_widget_ids"
+        private const val KEY_WALLPAPER = "wallpaper_preset"
+        private const val KEY_CUSTOM_WALLPAPER = "custom_wallpaper_uri"
+        private const val KEY_MATERIAL = "glass_material"
+        private const val KEY_GLASS_ALPHA = "glass_alpha"
+        private const val KEY_TINT = "glass_tint"
+        private const val KEY_REFLECTIONS = "glass_reflections"
+        private const val KEY_EDGES = "glass_edges"
+        private const val KEY_ICON_SIZE = "icon_size"
+        private const val KEY_LABELS = "icon_labels"
+        private const val KEY_WALLPAPER_BLUR = "wallpaper_blur"
+        private const val KEY_PERFORMANCE = "performance_mode"
+        private const val KEY_MOTION = "motion_effects"
+        private const val KEY_DOCK_ALPHA = "dock_alpha"
+        private const val KEY_WALLPAPER_DIM = "wallpaper_dim"
+        private const val KEY_COLUMNS = "home_columns"
+        private const val HOST_ID = 0x4C51
+        private const val wallpaperRequest = 4104
+    }
+}
