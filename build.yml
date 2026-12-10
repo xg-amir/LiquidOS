@@ -1,0 +1,84 @@
+name: Build LiquidOS Launcher APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Assemble debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      # actions/checkout always creates a SHA-1 repository, which fails with
+      # "mismatched algorithms: client sha1; server sha256" on SHA-256 repositories.
+      # This step picks the matching object format (a SHA-256 commit ID is 64 characters long).
+      - name: Checkout (SHA-1 and SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${#COMMIT}" -eq 64 ]; then FORMAT=sha256; else FORMAT=sha1; fi
+          echo "Repository object format: $FORMAT"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git init --object-format="$FORMAT" .
+          git remote add origin "$REPO_URL"
+          git -c "http.extraheader=$AUTH" fetch --no-tags --depth=1 origin "$COMMIT"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Make sure the Android SDK pieces this project needs are installed and licensed.
+      # Best effort: the runner image normally has them already, so a failure here is not fatal.
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+          else
+            echo "sdkmanager not found; relying on the runner's preinstalled SDK"
+          fi
+
+      # The repository has no Gradle wrapper, so install the Gradle version this project targets
+      # (Android Gradle Plugin 8.9.x needs Gradle 8.11.1 or newer).
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidOS-Launcher-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            app/build/reports/
+            app/build/outputs/logs/
+          if-no-files-found: ignore

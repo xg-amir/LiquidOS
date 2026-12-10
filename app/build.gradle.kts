@@ -11,8 +11,8 @@ android {
         applicationId = "com.liquidos.launcher"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.9.1"
+        versionCode = 14
+        versionName = "1.0.3"
     }
 
     buildFeatures { viewBinding = false }
