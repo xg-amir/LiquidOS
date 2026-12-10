@@ -81,6 +81,14 @@ class MainActivity : Activity() {
     private var pendingWidgetId = -1
     private var homeGridW = 0
     private val spring = SpringInterpolator()
+    private var customizeOpen = false
+    private var sheetAnimate = false
+    private var sheetScroll = 0
+    private var askedDefault = false
+    private var maxRefresh = 60f
+    private var appliedMode = -1
+    private var hintSession: android.os.PerformanceHintManager.Session? = null
+    private var frameListener: android.view.Window.OnFrameMetricsAvailableListener? = null
     private val prefs get() = getPreferences(MODE_PRIVATE)
     private val pickWidgetRequest = 4101
     private val bindWidgetRequest = 4102
@@ -115,20 +123,8 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
             View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-        try {
-            // Ask for the display's highest refresh rate at the current resolution (90/120 Hz panels).
-            @Suppress("DEPRECATION")
-            val display = windowManager.defaultDisplay
-            val cur = display.mode
-            val best = display.supportedModes
-                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
-                .maxByOrNull { it.refreshRate }
-            if (best != null) {
-                val lp = window.attributes
-                lp.preferredDisplayModeId = best.modeId
-                window.attributes = lp
-            }
-        } catch (_: Exception) { }
+        window.setBackgroundDrawable(null)
+        applyRefreshRate()
         widgetManager = AppWidgetManager.getInstance(this)
         widgetHost = AppWidgetHost(this, HOST_ID)
         widgetIds.addAll(prefs.getString(KEY_WIDGETS, "").orEmpty()
@@ -161,6 +157,11 @@ class MainActivity : Activity() {
         if (::widgetHost.isInitialized) try { widgetHost.startListening() } catch (_: Exception) { }
     }
 
+    override fun onPause() {
+        stopPerfHints()
+        super.onPause()
+    }
+
     override fun onStop() {
         stopJiggle()
         if (::widgetHost.isInitialized) try { widgetHost.stopListening() } catch (_: Exception) { }
@@ -169,6 +170,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        applyRefreshRate()
+        startPerfHints()
         if (skipNextResume) { skipNextResume = false; return }
         if (::root.isInitialized) {
             // Only rebuild when something actually changed; rebuilding on every return caused the stutter.
@@ -183,6 +186,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            customizeOpen -> closeCustomize()
             overlay != null -> dismissOverlay()
             drawerOpen -> showHome()
             editMode -> { editMode = false; showHome() }
@@ -197,13 +201,302 @@ class MainActivity : Activity() {
                 val dy = ev.rawY - downY
                 val dx = ev.rawX - downX
                 // Swipe down on the home screen opens Search, as on iOS.
-                if (!editMode && !dragging && overlay == null && !drawerOpen && currentPage < pageCount - 1 &&
+                if (!editMode && !dragging && !customizeOpen && overlay == null && !drawerOpen && currentPage < pageCount - 1 &&
                     dy > pt(110) && dy > abs(dx) * 2f && downY < resources.displayMetrics.heightPixels * 0.65f) {
                     showDrawer()
                 }
             }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+
+    // ------------------------------------------------------------------ speed
+
+    /** Asks the system for the panel's highest refresh rate at the current resolution (90/120 Hz). */
+    private fun applyRefreshRate() {
+        try {
+            @Suppress("DEPRECATION")
+            val display = windowManager.defaultDisplay
+            val cur = display.mode
+            val lp = window.attributes
+            if (!prefs.getBoolean(KEY_MAX_FPS, true)) {
+                if (appliedMode != -1) {
+                    lp.preferredDisplayModeId = 0
+                    lp.preferredRefreshRate = 0f
+                    window.attributes = lp
+                    appliedMode = -1
+                }
+                return
+            }
+            val best = display.supportedModes
+                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                .maxByOrNull { it.refreshRate } ?: return
+            maxRefresh = best.refreshRate
+            if (best.modeId != appliedMode) {
+                lp.preferredDisplayModeId = best.modeId
+                lp.preferredRefreshRate = best.refreshRate
+                window.attributes = lp
+                appliedMode = best.modeId
+            }
+            try {
+                // Android 15+: tell the compositor this window wants a high frame rate.
+                View::class.java.getMethod("setRequestedFrameRate", Float::class.javaPrimitiveType)
+                    .invoke(window.decorView, best.refreshRate)
+            } catch (_: Throwable) { }
+        } catch (_: Exception) { }
+    }
+
+    /** Android 12+: tells the CPU governor how long our frames take so it can raise clocks when needed. */
+    private fun startPerfHints() {
+        if (android.os.Build.VERSION.SDK_INT < 31 || hintSession != null || !prefs.getBoolean(KEY_MAX_FPS, true)) return
+        try {
+            val pm = getSystemService(android.os.PerformanceHintManager::class.java) ?: return
+            hintSession = pm.createHintSession(intArrayOf(android.os.Process.myTid()), (1_000_000_000L / maxRefresh).toLong())
+            val l = android.view.Window.OnFrameMetricsAvailableListener { _, fm, _ ->
+                hintSession?.reportActualWorkDuration(fm.getMetric(android.view.FrameMetrics.TOTAL_DURATION))
+            }
+            window.addOnFrameMetricsAvailableListener(l, edgeHandler)
+            frameListener = l
+        } catch (_: Throwable) { }
+    }
+
+    private fun stopPerfHints() {
+        frameListener?.let { try { window.removeOnFrameMetricsAvailableListener(it) } catch (_: Throwable) { } }
+        frameListener = null
+        try { hintSession?.close() } catch (_: Throwable) { }
+        hintSession = null
+    }
+
+    // ------------------------------------------------------------------ default launcher
+
+    private fun isDefaultHome(): Boolean {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        return packageManager.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName == packageName
+    }
+
+    /** Uses Android's official Home role request (Android 10+), or the Default apps screen on older versions. */
+    private fun requestDefaultLauncher() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val rm = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
+                    if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                        Toast.makeText(this, "LiquidOS is already your home app", Toast.LENGTH_SHORT).show()
+                    } else {
+                        startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME), 4201)
+                    }
+                    return
+                }
+            }
+            startActivity(Intent(android.provider.Settings.ACTION_HOME_SETTINGS))
+        } catch (_: Exception) {
+            try { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) } catch (_: Exception) { }
+            Toast.makeText(this, "Open Settings → Apps → Default apps → Home app", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun maybeAskDefault() {
+        if (askedDefault || isDefaultHome() || prefs.getInt(KEY_ASKED_DEFAULT, 0) >= 3) return
+        askedDefault = true
+        prefs.edit().putInt(KEY_ASKED_DEFAULT, prefs.getInt(KEY_ASKED_DEFAULT, 0) + 1).apply()
+        edgeHandler.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Make LiquidOS your home app?")
+                    .setMessage("Set it as the default launcher so the Home button opens it.")
+                    .setPositiveButton("Set as default") { _, _ -> requestDefaultLauncher() }
+                    .setNegativeButton("Later", null)
+                    .show()
+            }
+        }, 1200)
+    }
+
+    // ------------------------------------------------------------------ customize sheet
+
+    private fun openCustomize() {
+        customizeOpen = true
+        sheetAnimate = true
+        sheetScroll = 0
+        editMode = false
+        refresh()
+    }
+
+    private fun closeCustomize() {
+        customizeOpen = false
+        refresh()
+    }
+
+    private fun sheetLabel(text: String) = TextView(this).apply {
+        this.text = text.uppercase()
+        px(11f)
+        letterSpacing = 0.08f
+        setTextColor(Color.argb(170, 255, 255, 255))
+        setPadding(0, pt(16f), 0, pt(6f))
+    }
+
+    private fun chipRow(options: List<String>, selected: Int, onPick: (Int) -> Unit): View {
+        val scroll = android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        options.forEachIndexed { i, label ->
+            val on = i == selected
+            row.addView(TextView(this).apply {
+                text = label
+                px(13f)
+                gravity = Gravity.CENTER
+                setTextColor(if (on) Color.rgb(20, 24, 40) else Color.WHITE)
+                setPadding(pt(14f), 0, pt(14f), 0)
+                background = GradientDrawable().apply {
+                    cornerRadius = pt(17f).toFloat()
+                    setColor(if (on) Color.argb(235, 255, 255, 255) else Color.argb(50, 255, 255, 255))
+                }
+                setOnClickListener { onPick(i) }
+            }, LinearLayout.LayoutParams(-2, pt(34f)).apply { rightMargin = pt(8f) })
+        }
+        scroll.addView(row)
+        return scroll
+    }
+
+    private fun sliderRow(label: String, key: String, lo: Int, hi: Int, def: Int, suffix: String): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, pt(4f), 0, pt(2f)) }
+        val value = prefs.getInt(key, def).coerceIn(lo, hi)
+        val head = TextView(this).apply { text = "$label  $value$suffix"; px(14f); setTextColor(Color.WHITE) }
+        val bar = SeekBar(this)
+        bar.max = hi - lo
+        bar.progress = value - lo
+        bar.progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+        bar.thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { head.text = "$label  ${p + lo}$suffix" }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                prefs.edit().putInt(key, (s?.progress ?: 0) + lo).apply()
+                refresh()
+            }
+        })
+        box.addView(head)
+        box.addView(bar)
+        return box
+    }
+
+    private fun toggleRow(label: String, key: String, def: Boolean): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, pt(6f), 0, pt(6f)) }
+        row.addView(TextView(this).apply { text = label; px(14f); setTextColor(Color.WHITE) }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(android.widget.Switch(this).apply {
+            isChecked = prefs.getBoolean(key, def)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply(); refresh() }
+        })
+        return row
+    }
+
+    private fun actionRow(label: String, onClick: () -> Unit): View = TextView(this).apply {
+        text = label
+        px(14f)
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(pt(16f), 0, pt(16f), 0)
+        background = GradientDrawable().apply { cornerRadius = pt(14f).toFloat(); setColor(Color.argb(46, 255, 255, 255)) }
+        layoutParams = LinearLayout.LayoutParams(-1, pt(44f)).apply { topMargin = pt(8f) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun resetAppearance() {
+        prefs.edit().remove(KEY_LIQUID).remove(KEY_MATERIAL).remove(KEY_GLASS_ALPHA).remove(KEY_TINT)
+            .remove(KEY_REFLECTIONS).remove(KEY_EDGES).remove(KEY_ICON_SIZE).remove(KEY_LABELS)
+            .remove(KEY_WALLPAPER_BLUR).remove(KEY_PERFORMANCE).remove(KEY_MOTION).remove(KEY_DOCK_ALPHA)
+            .remove(KEY_WALLPAPER_DIM).remove(KEY_COLUMNS).remove(KEY_ICON_STYLE).remove(KEY_MAX_FPS).apply()
+        refresh()
+    }
+
+    private fun pickPhoto() {
+        val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try { startActivityForResult(pick, wallpaperRequest) } catch (_: Exception) {
+            Toast.makeText(this, "Photo picker unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** One bottom sheet with every common option. Changes apply live behind it. */
+    private fun addCustomizeSheet() {
+        val (_, screenH) = screenSize()
+        val sheetH = (screenH * 0.62f).toInt()
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pt(20f), pt(2f), pt(20f), pt(24f))
+        }
+        fun pick(key: String, v: Int) { prefs.edit().putInt(key, v).apply(); refresh() }
+        body.addView(sheetLabel("Liquid Glass"))
+        body.addView(sliderRow("Clear  ↔  Tinted", KEY_LIQUID, 0, 100, 45, "%"))
+        body.addView(chipRow(listOf("Liquid", "Frost", "Clear", "Classic"), prefs.getInt(KEY_MATERIAL, 0)) { pick(KEY_MATERIAL, it) })
+        body.addView(sheetLabel("Tint"))
+        body.addView(chipRow(listOf("Ice", "Silver", "Violet", "Rose", "Mint", "Warm"), prefs.getInt(KEY_TINT, 0)) { pick(KEY_TINT, it) })
+        body.addView(sheetLabel("Icons"))
+        body.addView(chipRow(listOf("Default", "Clear glass", "Dark"), prefs.getInt(KEY_ICON_STYLE, 0)) { pick(KEY_ICON_STYLE, it) })
+        body.addView(chipRow(listOf("4 columns", "5 columns"), prefs.getInt(KEY_COLUMNS, 4).coerceIn(4, 5) - 4) { pick(KEY_COLUMNS, it + 4) })
+        body.addView(sliderRow("Icon size", KEY_ICON_SIZE, 44, 70, 60, ""))
+        body.addView(toggleRow("Icon labels", KEY_LABELS, true))
+        body.addView(sheetLabel("Wallpaper"))
+        val custom = prefs.getString(KEY_CUSTOM_WALLPAPER, null) != null
+        val preset = if (custom) 7 else prefs.getInt(KEY_WALLPAPER, -1)
+        body.addView(chipRow(listOf("Aurora", "Ocean", "Violet", "Sunset", "Midnight", "Emerald", "Rose", "Photo…"), preset) {
+            if (it == 7) pickPhoto() else {
+                prefs.edit().putInt(KEY_WALLPAPER, it).remove(KEY_CUSTOM_WALLPAPER).apply()
+                refresh()
+            }
+        })
+        body.addView(sliderRow("Blur", KEY_WALLPAPER_BLUR, 0, 24, 6, ""))
+        body.addView(sliderRow("Dim", KEY_WALLPAPER_DIM, 0, 60, 14, "%"))
+        body.addView(sheetLabel("Speed"))
+        body.addView(toggleRow("Max refresh rate (90 / 120 Hz)", KEY_MAX_FPS, true))
+        body.addView(toggleRow("Liquid glass shader", KEY_REFLECTIONS, true))
+        body.addView(toggleRow("Animations", KEY_MOTION, true))
+        body.addView(toggleRow("Performance mode (lightest)", KEY_PERFORMANCE, false))
+        body.addView(sheetLabel("Launcher"))
+        body.addView(actionRow(if (isDefaultHome()) "LiquidOS is your home app ✓" else "Set as default home app") { requestDefaultLauncher() })
+        body.addView(actionRow("Add widget") { customizeOpen = false; pickWidget() })
+        body.addView(actionRow("Root / Shizuku") { showPrivilegeInfo() })
+        body.addView(actionRow("Reset appearance") { resetAppearance() })
+
+        val header = FrameLayout(this)
+        header.addView(TextView(this).apply {
+            text = "Customize"
+            px(17f)
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.START).apply { leftMargin = pt(20f) })
+        header.addView(TextView(this).apply {
+            text = "Done"
+            px(14f)
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(20, 24, 40))
+            background = GradientDrawable().apply { cornerRadius = pt(16f).toFloat(); setColor(Color.argb(235, 255, 255, 255)) }
+            setOnClickListener { closeCustomize() }
+        }, FrameLayout.LayoutParams(pt(66f), pt(32f), Gravity.CENTER_VERTICAL or Gravity.END).apply { rightMargin = pt(16f) })
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassSurface(0.5f, pt(34f).toFloat(), null, false, 0.5f)
+            isClickable = true
+        }
+        sheet.addView(header, LinearLayout.LayoutParams(-1, pt(56f)))
+        val sheetScrollView = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(body)
+            setOnScrollChangeListener { _, _, y, _, _ -> sheetScroll = y }
+            post { scrollTo(0, sheetScroll) }
+        }
+        sheet.addView(sheetScrollView, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(sheet, FrameLayout.LayoutParams(-1, sheetH, Gravity.BOTTOM).apply {
+            setMargins(pt(8f), 0, pt(8f), safeBottom() + pt(6f))
+        })
+        if (sheetAnimate) {
+            sheetAnimate = false
+            sheet.translationY = sheetH.toFloat()
+            sheet.animate().translationY(0f).setDuration(480).setInterpolator(spring).start()
+        }
     }
 
     // ------------------------------------------------------------------ data
@@ -229,7 +522,7 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        edgeHandler.post { animateNext = false; showHome() }
+        edgeHandler.post { animateNext = false; applyRefreshRate(); showHome() }
     }
 
     private fun defaultDock(): List<String> {
@@ -426,12 +719,20 @@ class MainActivity : Activity() {
     /** The wallpaper as shown on screen (already blurred), cached. The glass samples this same bitmap. */
     private fun wallpaperBitmap(w: Int, h: Int): Bitmap {
         val blur = if (prefs.getBoolean(KEY_PERFORMANCE, false)) 0 else prefs.getInt(KEY_WALLPAPER_BLUR, 6)
-        val key = "${wallpaperKeyNow()}|$blur|$w|$h"
+        val dim = prefs.getInt(KEY_WALLPAPER_DIM, 14)
+        val key = "${wallpaperKeyNow()}|$blur|$dim|$w|$h"
         val cached = backdropBitmap
         if (cached != null && key == backdropKey) return cached
         val src = currentWallpaper()
         val bmp = if (blur > 0) GlassKit.renderBlurred(src, w, h, 3, maxOf(1, blur / 3), 3)
             else GlassKit.renderBlurred(src, w, h, 1, 0, 0)
+        val shade = android.graphics.Paint()
+        shade.shader = android.graphics.LinearGradient(
+            0f, 0f, 0f, bmp.height.toFloat(),
+            intArrayOf(Color.argb(40, 5, 8, 22), Color.argb(dim * 255 / 100, 5, 8, 22), Color.argb(96, 4, 6, 18)),
+            floatArrayOf(0f, 0.5f, 1f), android.graphics.Shader.TileMode.CLAMP
+        )
+        android.graphics.Canvas(bmp).drawRect(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat(), shade)
         backdropBitmap = bmp
         backdropKey = key
         return bmp
@@ -449,12 +750,12 @@ class MainActivity : Activity() {
         backdrop = Backdrop(bmp, target)
     }
 
-    private fun glassSurface(defaultOpacity: Float, radius: Float, opacityKey: String? = null, squircle: Boolean = false): Drawable {
+    private fun glassSurface(defaultOpacity: Float, radius: Float, opacityKey: String? = null, squircle: Boolean = false, forceAlpha: Float? = null): Drawable {
         val material = prefs.getInt(KEY_MATERIAL, 0)
         val materialAlpha = when (material) { 1 -> 0.42f; 2 -> 0.12f; else -> defaultOpacity }
         val selectedAlpha = if (opacityKey != null) prefs.getInt(opacityKey, (defaultOpacity * 100).toInt())
             else prefs.getInt(KEY_GLASS_ALPHA, (materialAlpha * 100).toInt())
-        val alpha = selectedAlpha.coerceIn(5, 60) / 100f
+        val alpha = forceAlpha ?: (selectedAlpha.coerceIn(5, 60) / 100f)
         val tint = when (prefs.getInt(KEY_TINT, 0)) {
             1 -> intArrayOf(242, 246, 255)
             2 -> intArrayOf(218, 204, 255)
@@ -549,6 +850,7 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ home screen
 
     private fun showHome() {
+        if (editMode) customizeOpen = false
         stopJiggle()
         dismissOverlayQuiet()
         drawerOpen = false
@@ -557,12 +859,6 @@ class MainActivity : Activity() {
         root = FrameLayout(this)
         addWallpaperBackground(root)
         root.setOnApplyWindowInsetsListener { _, insets -> onInsets(insets, true); insets }
-        root.addView(View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.argb(40, 5, 8, 22), Color.argb(prefs.getInt(KEY_WALLPAPER_DIM, 14) * 255 / 100, 5, 8, 22), Color.argb(96, 4, 6, 18))
-            )
-        }, FrameLayout.LayoutParams(-1, -1))
 
         // Everything below is laid out in iOS points (reference screen 390 x 844) and scaled by [unit],
         // so every phone, size and density gets the same proportions and the same grid positions.
@@ -628,6 +924,7 @@ class MainActivity : Activity() {
             setPadding(pt(24f), 0, pt(26f), 0)
             background = glassSurface(0.20f, pt(16f).toFloat())
             setOnClickListener { showDrawer() }
+            setOnLongClickListener { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); openCustomize(); true }
         }
 
         val dockMargin = pt(8f)
@@ -653,9 +950,11 @@ class MainActivity : Activity() {
         content.addView(dock, LinearLayout.LayoutParams(-1, dockH).apply { setMargins(dockMargin, 0, dockMargin, dockBottom) })
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
         if (editMode) addEditBar()
+        if (customizeOpen) addCustomizeSheet()
         setContentView(root)
-        if (animateNext && !editMode) animateIn(content)
+        if (animateNext && !editMode && !customizeOpen) animateIn(content)
         animateNext = true
+        maybeAskDefault()
     }
 
     private fun buildHomePage(page: Int, cols: Int, rowH: Int, widgetsH: Int, shown: List<Int>, cellW: Int, sidePad: Int): View {
@@ -936,9 +1235,11 @@ class MainActivity : Activity() {
             background = glassSurface(0.30f, pt(18).toFloat())
             setOnClickListener {
                 showMenu(it, listOf(
+                    Act("Customize") { openCustomize() },
                     Act("Add Widget") { pickWidget() },
                     Act("Wallpaper") { showWallpaperPicker() },
-                    Act("Launcher Settings") { showSettings() },
+                    Act("Set as default home app") { requestDefaultLauncher() },
+                    Act("More settings") { showSettings() },
                     Act("Quick Settings Shortcuts") { showQuickPanel() },
                     Act("Root / Shizuku") { showPrivilegeInfo() }
                 ))
@@ -1161,6 +1462,7 @@ class MainActivity : Activity() {
         dismissOverlayQuiet()
         drawerOpen = true
         editMode = false
+        customizeOpen = false
         unit = computeUnit()
         root = FrameLayout(this)
         addWallpaperBackground(root)
@@ -1745,6 +2047,8 @@ class MainActivity : Activity() {
         private const val KEY_DOCK_ALPHA = "dock_alpha"
         private const val KEY_WALLPAPER_DIM = "wallpaper_dim"
         private const val KEY_COLUMNS = "home_columns"
+        private const val KEY_MAX_FPS = "max_refresh_rate"
+        private const val KEY_ASKED_DEFAULT = "asked_default_home"
         private const val HOST_ID = 0x4C51
         private const val wallpaperRequest = 4104
     }

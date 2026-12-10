@@ -26,6 +26,7 @@ import android.os.Build
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewGroup
 import android.widget.HorizontalScrollView
 import kotlin.math.abs
 import kotlin.math.pow
@@ -594,21 +595,33 @@ class PagerScroll(ctx: Context, private val onPosition: (Float) -> Unit) : Horiz
 
     private var snapAnim: ValueAnimator? = null
 
+    /** While pages move they are drawn from GPU textures, so scrolling costs almost no CPU. */
+    private fun setPageLayers(on: Boolean) {
+        val row = getChildAt(0) as? ViewGroup ?: return
+        for (i in 0 until row.childCount) {
+            row.getChildAt(i).setLayerType(if (on) LAYER_TYPE_HARDWARE else LAYER_TYPE_NONE, null)
+        }
+    }
+
     fun goTo(page: Int) {
         val target = page * pageWidth
         val from = scrollX
         snapAnim?.cancel()
-        if (from == target) return
+        if (from == target) { setPageLayers(false); return }
+        setPageLayers(true)
         snapAnim = ValueAnimator.ofInt(from, target).apply {
             duration = 480L
             interpolator = SpringInterpolator(0.84f, 11f)
             addUpdateListener { scrollTo(it.animatedValue as Int, 0) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) { setPageLayers(false) }
+            })
             start()
         }
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) snapAnim?.cancel()
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) { snapAnim?.cancel(); setPageLayers(true) }
         val t = tracker ?: VelocityTracker.obtain().also { tracker = it }
         t.addMovement(ev)
         val handled = super.onTouchEvent(ev)

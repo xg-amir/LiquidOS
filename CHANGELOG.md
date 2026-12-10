@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 — Speed, Customize sheet, official default launcher
+- Speed: requests the display's highest refresh rate (90/120 Hz where the panel supports it) through both the display-mode and refresh-rate hints, plus the Android 15 frame-rate request; reports frame times to Android's performance hint service (Android 12+) so the CPU can raise clocks when frames run long; pages are drawn from GPU textures while they scroll; the dim layer is baked into the wallpaper bitmap (one less full-screen layer) and the window background is removed.
+- New Customize sheet (edit mode "+" → Customize, or long-press the Search pill): Liquid Glass slider, glass style, tint, icon style/size/columns, labels, wallpaper presets and photo, blur and dim, speed toggles, default-launcher button and reset, all with live preview behind the sheet.
+- Official default launcher: uses Android's Home role request (Android 10+) or the Default apps screen on older versions, with a one-time prompt (up to three launches) when LiquidOS is not the home app.
+- Glass and wallpaper now match exactly because both use the same cached bitmap.
+
 ## 1.0.4 — Liquid glass, smoother motion, widget fix
 - Liquid Glass is now a real refraction shader on Android 13+ (AGSL): the background bends at the glass edge with chromatic dispersion, a specular rim and a soft sheen, instead of a frosted blur. Older Android versions use an improved non-shader fallback. Validated with Skia's shader compiler.
 - Continuous (iOS-style) corners on the dock, menus, widgets and every glass panel instead of plain circular arcs.

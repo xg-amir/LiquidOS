@@ -15,6 +15,12 @@ An Android launcher styled after iOS 27 and its Liquid Glass design language.
 - **Long-press an icon** for its menu. **Long-press empty space** to edit the home screen.
 - In edit mode: drag icons to reorder, drop one onto another to make a folder, tap **+** for widgets, wallpaper and settings, tap **Done** to finish.
 
+## Customizing
+Long-press the **Search** pill, or tap **+** in edit mode and choose **Customize**. One sheet holds the glass, icon, wallpaper and speed options, and changes show live behind it.
+
+## Speed
+The launcher asks Android for the panel's highest refresh rate and sends frame-time hints to the CPU governor. The phone still has the final say: if the system refresh rate is set to Standard/60 Hz, or the panel is 90 Hz, that is the maximum you will get.
+
 ## Layout
 Positions follow iOS: a 390 x 844 pt reference screen scaled to your display, 4 x 6 grid of 60 pt icons, dock under the grid columns. Safe areas are detected automatically. The numbers are my best reconstruction of Apple's layout, not official values, so expect to be a few points off.
 
