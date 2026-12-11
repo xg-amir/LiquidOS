@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 — Performance, widgets, drag and drop
+- Performance: app icons are rendered once into a bitmap cache and drawn as textures instead of being re-composited every frame; the glass shader does about half the work per pixel (analytic edge normal, 3 texture reads instead of 7); the dock, Search pill, clock and widgets are cached as GPU layers; pages are cached as GPU textures while swiping.
+- Auto quality: the launcher watches real frame times and, if a phone keeps missing frames, steps the glass quality down by itself (no refraction shader, then flat glass). Customize → Speed → Auto quality / High / Low overrides it.
+- Default home-screen clock and date card (Off, Small or Medium in Customize).
+- Widgets snap to three clean iOS sizes: Small (2x2), Medium (4x2) and Large (4x4). Odd Android shapes such as 1x2 or 3x2 are no longer stretched; 3x3 and 4x4 widgets become Large, 2x2 and smaller become Small. Two small widgets sit side by side. Long-press a widget to change its size or remove it.
+- Dragging icons: dropping on an occupied spot now inserts the icon before or after it (the target slides aside to show where it will land). A folder is only created or filled after you hold over an icon for about half a second (it grows to show it is armed), or when you drop on the middle of an existing folder.
+- Up to six widgets can be stored (previously two).
+
 ## 1.1.0 — Speed, Customize sheet, official default launcher
 - Speed: requests the display's highest refresh rate (90/120 Hz where the panel supports it) through both the display-mode and refresh-rate hints, plus the Android 15 frame-rate request; reports frame times to Android's performance hint service (Android 12+) so the CPU can raise clocks when frames run long; pages are drawn from GPU textures while they scroll; the dim layer is baked into the wallpaper bitmap (one less full-screen layer) and the window background is removed.
 - New Customize sheet (edit mode "+" → Customize, or long-press the Search pill): Liquid Glass slider, glass style, tint, icon style/size/columns, labels, wallpaper presets and photo, blur and dim, speed toggles, default-launcher button and reset, all with live preview behind the sheet.

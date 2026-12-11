@@ -177,34 +177,20 @@ uniform float radius;
 uniform float refr;
 uniform float bevel;
 uniform float rimW;
-uniform float blurPx;
-uniform float intensity;
 uniform float4 tint;
-
-float sdBox(float2 p, float2 b, float r) {
-    float2 q = abs(p) - b + float2(r, r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0))) - r;
-}
 
 half4 main(float2 frag) {
     float2 hs = size * 0.5;
     float2 c = frag - origin - hs;
-    float d = sdBox(c, hs, radius);
+    float2 q = abs(c) - hs + float2(radius, radius);
+    float d = min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0))) - radius;
     float cover = clamp(0.5 - d, 0.0, 1.0);
-    float2 grad = float2(
-        sdBox(c + float2(1.0, 0.0), hs, radius) - sdBox(c - float2(1.0, 0.0), hs, radius),
-        sdBox(c + float2(0.0, 1.0), hs, radius) - sdBox(c - float2(0.0, 1.0), hs, radius));
-    float2 n = grad / max(length(grad), 0.0001);
+    float2 g = (q.x > 0.0 && q.y > 0.0) ? normalize(q) : (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
+    float2 n = float2(c.x < 0.0 ? -g.x : g.x, c.y < 0.0 ? -g.y : g.y);
     float depth = clamp(-d / bevel, 0.0, 1.0);
     float bend = (1.0 - depth) * (1.0 - depth);
     float2 off = n * bend * refr;
-    float2 p0 = frag + off;
-    float4 base = float4(img.eval(p0)) * 0.36
-        + float4(img.eval(p0 + float2(blurPx, blurPx))) * 0.16
-        + float4(img.eval(p0 + float2(-blurPx, blurPx))) * 0.16
-        + float4(img.eval(p0 + float2(blurPx, -blurPx))) * 0.16
-        + float4(img.eval(p0 + float2(-blurPx, -blurPx))) * 0.16;
-    float3 col = base.rgb;
+    float3 col = float4(img.eval(frag + off)).rgb;
     float k = clamp(bend * 1.4, 0.0, 1.0);
     col.r = mix(col.r, float4(img.eval(frag + off * 1.25)).r, k);
     col.b = mix(col.b, float4(img.eval(frag + off * 0.75)).b, k);
@@ -236,7 +222,7 @@ half4 main(float2 frag) {
 
     fun configure(
         holder: Any, bitmap: BitmapShader, ox: Float, oy: Float, w: Float, h: Float, radius: Float,
-        refr: Float, bevel: Float, rimW: Float, blurPx: Float, intensity: Float, tint: FloatArray
+        refr: Float, bevel: Float, rimW: Float, tint: FloatArray
     ): Shader {
         val s = holder as RuntimeShader
         s.setInputShader("img", bitmap)
@@ -246,8 +232,6 @@ half4 main(float2 frag) {
         s.setFloatUniform("refr", refr)
         s.setFloatUniform("bevel", bevel)
         s.setFloatUniform("rimW", rimW)
-        s.setFloatUniform("blurPx", blurPx)
-        s.setFloatUniform("intensity", intensity)
         s.setFloatUniform("tint", tint[0], tint[1], tint[2], tint[3])
         return s
     }
@@ -327,7 +311,7 @@ class GlassDrawable(
                         h, shader, rect.left, rect.top, rect.width(), rect.height(), corner,
                         density * (17f - 9f * intensity),
                         (minDim * 0.25f).coerceIn(10f * density, 28f * density),
-                        1.7f * density, density * (0.8f + 2.4f * intensity), intensity,
+                        1.7f * density,
                         floatArrayOf(tint[0] / 255f, tint[1] / 255f, tint[2] / 255f, tintA)
                     )
                     paint.style = Paint.Style.FILL
@@ -400,17 +384,29 @@ class GlassDrawable(
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-/** App icon rendered into an iOS-style squircle. [style]: 0 default, 1 clear glass, 2 dark. */
+/** Shared cache of finished icon bitmaps, so an icon is drawn from a texture instead of being re-composited. */
+object IconCache {
+    private val cache = object : android.util.LruCache<String, Bitmap>(40 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bmp: Bitmap) { cache.put(key, bmp) }
+    fun clear() { cache.evictAll() }
+}
+
+/**
+ * App icon rendered into an iOS-style squircle. [style]: 0 default, 1 clear glass, 2 dark.
+ * Styles 0 and 2 are rendered once into [IconCache] (when a [cacheKey] is given) and then simply blitted.
+ */
 class IconDrawable(
     private val src: Drawable,
     private val style: Int,
     backdrop: Backdrop?,
-    private val density: Float
+    private val density: Float,
+    private val cacheKey: String? = null
 ) : Drawable() {
-    private val path = Path()
-    private val rect = RectF()
-    private val built = Rect()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val blit = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layer = Rect()
     private val tile = GlassDrawable(backdrop, 0f, true, 0.55f, intArrayOf(232, 240, 255), 0.20f, true, true, density)
     private val mono = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
@@ -427,7 +423,7 @@ class IconDrawable(
         layer.set((cx - half).toInt(), (cy - half).toInt(), (cx + half).toInt(), (cy + half).toInt())
     }
 
-    private fun drawArt(canvas: Canvas, b: Rect, foregroundOnly: Boolean, filter: ColorFilter?) {
+    private fun drawArt(canvas: Canvas, b: Rect, r: RectF, foregroundOnly: Boolean, filter: ColorFilter?) {
         if (src is AdaptiveIconDrawable) {
             layerBounds(b)
             if (!foregroundOnly) src.background?.let { it.setBounds(layer); it.draw(canvas) }
@@ -440,9 +436,9 @@ class IconDrawable(
         } else {
             if (!foregroundOnly) {
                 paint.style = Paint.Style.FILL
-                paint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom,
+                paint.shader = LinearGradient(0f, r.top, 0f, r.bottom,
                     Color.rgb(248, 249, 251), Color.rgb(222, 225, 232), Shader.TileMode.CLAMP)
-                canvas.drawRect(rect, paint)
+                canvas.drawRect(r, paint)
                 paint.shader = null
             }
             val inset = (b.width() * 0.16f).toInt()
@@ -453,32 +449,31 @@ class IconDrawable(
         }
     }
 
-    override fun draw(canvas: Canvas) {
-        val b = bounds
-        if (b.width() <= 0 || b.height() <= 0) return
-        if (b != built) { rect.set(b); path.set(GlassKit.superellipse(rect)); built.set(b) }
+    private fun drawContent(canvas: Canvas, b: Rect) {
+        val r = RectF(b)
+        val path = GlassKit.superellipse(r)
         val save = canvas.save()
         canvas.clipPath(path)
         if (style == 1) {
             tile.setBounds(b)
             tile.callback = callback
             tile.draw(canvas)
-            drawArt(canvas, b, true, mono)
+            drawArt(canvas, b, r, true, mono)
         } else {
-            drawArt(canvas, b, false, null)
+            drawArt(canvas, b, r, false, null)
             if (style == 2) {
                 paint.style = Paint.Style.FILL
                 paint.shader = null
                 paint.color = Color.argb(125, 0, 0, 0)
-                canvas.drawRect(rect, paint)
+                canvas.drawRect(r, paint)
             }
         }
         // Soft top light and an inner edge, as on iOS 26+ icons.
         paint.style = Paint.Style.FILL
-        paint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom,
+        paint.shader = LinearGradient(0f, r.top, 0f, r.bottom,
             intArrayOf(Color.argb(44, 255, 255, 255), Color.TRANSPARENT, Color.argb(26, 0, 0, 0)),
             floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
-        canvas.drawRect(rect, paint)
+        canvas.drawRect(r, paint)
         paint.shader = null
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 1.6f * density
@@ -486,6 +481,23 @@ class IconDrawable(
         canvas.drawPath(path, paint)
         paint.style = Paint.Style.FILL
         canvas.restoreToCount(save)
+    }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        if (b.width() <= 0 || b.height() <= 0) return
+        if (style != 1 && cacheKey != null) {
+            val key = "$cacheKey|$style|${b.width()}"
+            var bmp = IconCache.get(key)
+            if (bmp == null) {
+                bmp = Bitmap.createBitmap(b.width(), b.height(), Bitmap.Config.ARGB_8888)
+                drawContent(Canvas(bmp), Rect(0, 0, b.width(), b.height()))
+                IconCache.put(key, bmp)
+            }
+            canvas.drawBitmap(bmp, null, b, blit)
+            return
+        }
+        drawContent(canvas, b)
     }
 
     override fun setAlpha(alpha: Int) {}

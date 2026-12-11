@@ -86,6 +86,13 @@ class MainActivity : Activity() {
     private var sheetScroll = 0
     private var askedDefault = false
     private var maxRefresh = 60f
+    private var autoLevel = 0
+    private var jankFrames = 0
+    private var countedFrames = 0
+    private var quietUntil = 0L
+    private val hoverHandler = Handler(Looper.getMainLooper())
+    private class WItem(val id: Int, val size: Int)
+    private class WRow(val items: List<WItem>, val h: Int)
     private var appliedMode = -1
     private var hintSession: android.os.PerformanceHintManager.Session? = null
     private var frameListener: android.view.Window.OnFrameMetricsAvailableListener? = null
@@ -130,6 +137,7 @@ class MainActivity : Activity() {
         widgetIds.addAll(prefs.getString(KEY_WIDGETS, "").orEmpty()
             .split(",").mapNotNull { it.toIntOrNull() })
         unit = computeUnit()
+        autoLevel = prefs.getInt(KEY_AUTO_LEVEL, 0)
         loadApps()
         skipNextResume = true
         showHome()
@@ -247,18 +255,44 @@ class MainActivity : Activity() {
         } catch (_: Exception) { }
     }
 
-    /** Android 12+: tells the CPU governor how long our frames take so it can raise clocks when needed. */
+    /** 0 = full liquid glass, 1 = no refraction shader, 2 = flat glass and default icons. */
+    private fun qualityLevel(): Int = when (prefs.getInt(KEY_QUALITY, 0)) { 1 -> 0; 2 -> 2; else -> autoLevel }
+
+    /**
+     * Watches real frame times. It feeds Android's CPU performance-hint service (Android 12+) and, in Auto quality,
+     * steps the glass quality down if the phone keeps missing frames, so a slow GPU never ends up at 20 fps.
+     */
     private fun startPerfHints() {
-        if (android.os.Build.VERSION.SDK_INT < 31 || hintSession != null || !prefs.getBoolean(KEY_MAX_FPS, true)) return
+        if (frameListener != null) return
         try {
-            val pm = getSystemService(android.os.PerformanceHintManager::class.java) ?: return
-            hintSession = pm.createHintSession(intArrayOf(android.os.Process.myTid()), (1_000_000_000L / maxRefresh).toLong())
-            val l = android.view.Window.OnFrameMetricsAvailableListener { _, fm, _ ->
-                hintSession?.reportActualWorkDuration(fm.getMetric(android.view.FrameMetrics.TOTAL_DURATION))
+            if (android.os.Build.VERSION.SDK_INT >= 31 && prefs.getBoolean(KEY_MAX_FPS, true)) {
+                val pm = getSystemService(android.os.PerformanceHintManager::class.java)
+                hintSession = pm?.createHintSession(intArrayOf(android.os.Process.myTid()), (1_000_000_000L / maxRefresh).toLong())
             }
+            val l = android.view.Window.OnFrameMetricsAvailableListener { _, fm, _ -> onFrame(fm) }
             window.addOnFrameMetricsAvailableListener(l, edgeHandler)
             frameListener = l
         } catch (_: Throwable) { }
+    }
+
+    private fun onFrame(fm: android.view.FrameMetrics) {
+        val total = fm.getMetric(android.view.FrameMetrics.TOTAL_DURATION)
+        try { hintSession?.reportActualWorkDuration(total) } catch (_: Throwable) { }
+        if (prefs.getInt(KEY_QUALITY, 0) != 0 || autoLevel >= 2) return
+        if (android.os.SystemClock.uptimeMillis() < quietUntil || fm.getMetric(android.view.FrameMetrics.FIRST_DRAW_FRAME) == 1L) return
+        countedFrames++
+        if (total > 26_000_000L) jankFrames++
+        if (countedFrames >= 90) {
+            val degrade = jankFrames >= 45
+            countedFrames = 0
+            jankFrames = 0
+            if (degrade) {
+                autoLevel++
+                prefs.edit().putInt(KEY_AUTO_LEVEL, autoLevel).apply()
+                Toast.makeText(this, "Lowering glass quality for smoother motion", Toast.LENGTH_SHORT).show()
+                refresh()
+            }
+        }
     }
 
     private fun stopPerfHints() {
@@ -404,7 +438,9 @@ class MainActivity : Activity() {
         prefs.edit().remove(KEY_LIQUID).remove(KEY_MATERIAL).remove(KEY_GLASS_ALPHA).remove(KEY_TINT)
             .remove(KEY_REFLECTIONS).remove(KEY_EDGES).remove(KEY_ICON_SIZE).remove(KEY_LABELS)
             .remove(KEY_WALLPAPER_BLUR).remove(KEY_PERFORMANCE).remove(KEY_MOTION).remove(KEY_DOCK_ALPHA)
-            .remove(KEY_WALLPAPER_DIM).remove(KEY_COLUMNS).remove(KEY_ICON_STYLE).remove(KEY_MAX_FPS).apply()
+            .remove(KEY_WALLPAPER_DIM).remove(KEY_COLUMNS).remove(KEY_ICON_STYLE).remove(KEY_MAX_FPS)
+            .remove(KEY_QUALITY).remove(KEY_AUTO_LEVEL).remove(KEY_CLOCK_WIDGET).apply()
+        autoLevel = 0
         refresh()
     }
 
@@ -449,7 +485,13 @@ class MainActivity : Activity() {
         })
         body.addView(sliderRow("Blur", KEY_WALLPAPER_BLUR, 0, 24, 6, ""))
         body.addView(sliderRow("Dim", KEY_WALLPAPER_DIM, 0, 60, 14, "%"))
+        body.addView(sheetLabel("Home clock"))
+        body.addView(chipRow(listOf("Off", "Small", "Medium"), prefs.getInt(KEY_CLOCK_WIDGET, 2)) { pick(KEY_CLOCK_WIDGET, it) })
         body.addView(sheetLabel("Speed"))
+        body.addView(chipRow(listOf("Auto quality", "High", "Low"), prefs.getInt(KEY_QUALITY, 0)) {
+            if (it == 0) { autoLevel = 0; prefs.edit().putInt(KEY_AUTO_LEVEL, 0).apply() }
+            pick(KEY_QUALITY, it)
+        })
         body.addView(toggleRow("Max refresh rate (90 / 120 Hz)", KEY_MAX_FPS, true))
         body.addView(toggleRow("Liquid glass shader", KEY_REFLECTIONS, true))
         body.addView(toggleRow("Animations", KEY_MOTION, true))
@@ -553,6 +595,7 @@ class MainActivity : Activity() {
         val signature = matches.map { it.activityInfo.packageName }.sorted().joinToString(",")
         if (!force && signature == appsSignature && apps.isNotEmpty()) return false
         appsSignature = signature
+        IconCache.clear()
         apps.clear()
         apps.addAll(matches.mapNotNull { info ->
             val pkg = info.activityInfo.packageName
@@ -601,14 +644,15 @@ class MainActivity : Activity() {
     private fun isOnHome(pkg: String): Boolean =
         pkg in dockPackages || items.any { if (isFolder(it)) pkg in parseFolder(it).pkgs else it == pkg }
 
-    private fun dropOnItem(from: String, target: String, center: Boolean) {
+    /** [merge] = a deliberate hover (or drop on a folder's centre); otherwise the icon is inserted before/after [target]. */
+    private fun dropOnItem(from: String, target: String, merge: Boolean, before: Boolean) {
         dragging = false
         val fi = indexOfKey(from)
         val ti = indexOfKey(target)
         if (fi < 0 || ti < 0 || fi == ti) return
         val fromItem = items[fi]
         val targetItem = items[ti]
-        if (center && !isFolder(fromItem)) {
+        if (merge && !isFolder(fromItem)) {
             if (isFolder(targetItem)) {
                 val f = parseFolder(targetItem)
                 items[ti] = folderString(f.id, f.name, f.pkgs + fromItem)
@@ -618,7 +662,9 @@ class MainActivity : Activity() {
             items.removeAt(fi)
         } else {
             val moved = items.removeAt(fi)
-            items.add(ti.coerceAtMost(items.size), moved)
+            var at = indexOfKey(target)
+            if (!before) at++
+            items.add(at.coerceIn(0, items.size), moved)
         }
         saveItems()
         refresh()
@@ -765,9 +811,10 @@ class MainActivity : Activity() {
             else -> intArrayOf(220, 237, 255)
         }
         val perf = prefs.getBoolean(KEY_PERFORMANCE, false)
+        val level = qualityLevel()
         return GlassDrawable(
-            backdrop, radius, squircle, prefs.getInt(KEY_LIQUID, 45) / 100f, tint, alpha,
-            prefs.getBoolean(KEY_REFLECTIONS, true) && !perf, prefs.getBoolean(KEY_EDGES, true),
+            if (level >= 2) null else backdrop, radius, squircle, prefs.getInt(KEY_LIQUID, 45) / 100f, tint, alpha,
+            prefs.getBoolean(KEY_REFLECTIONS, true) && !perf && level < 1, prefs.getBoolean(KEY_EDGES, true),
             resources.displayMetrics.density
         )
     }
@@ -850,11 +897,12 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ home screen
 
     private fun showHome() {
+        quietUntil = android.os.SystemClock.uptimeMillis() + 2500
         if (editMode) customizeOpen = false
         stopJiggle()
         dismissOverlayQuiet()
         drawerOpen = false
-        iconStyle = prefs.getInt(KEY_ICON_STYLE, 0)
+        iconStyle = prefs.getInt(KEY_ICON_STYLE, 0).let { if (qualityLevel() >= 2 && it == 1) 0 else it }
         unit = computeUnit()
         root = FrameLayout(this)
         addWallpaperBackground(root)
@@ -879,8 +927,8 @@ class MainActivity : Activity() {
         val gridTop = topInset + pt(24f)
         val bottomStack = dotsH + pillH + pt(12f) + dockH + dockBottom
         val pagerH = screenH - gridTop - bottomStack
-        val shown = shownWidgets(pagerH - rowPitch)
-        val widgetsH = shown.sumOf { id -> widgetManager.getAppWidgetInfo(id)?.let { widgetSizePx(it).second + pt(16f) } ?: 0 }
+        val widgetRows = widgetRows(pagerH - rowPitch)
+        val widgetsH = widgetRows.sumOf { it.h + pt(18f) }
         val rowsFull = (pagerH / rowPitch).coerceIn(1, 6)
         val rows0 = ((pagerH - widgetsH) / rowPitch).coerceIn(1, rowsFull)
         val cap0 = cols * rows0
@@ -906,7 +954,7 @@ class MainActivity : Activity() {
         ps.pageWidth = screenW
         pager = ps
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (p in starts.indices) row.addView(buildHomePage(p, cols, rowPitch, widgetsH, shown, cellW, sidePad), LinearLayout.LayoutParams(screenW, -1))
+        for (p in starts.indices) row.addView(buildHomePage(p, cols, rowPitch, widgetsH, widgetRows, cellW, sidePad), LinearLayout.LayoutParams(screenW, -1))
         row.addView(buildLibraryPage(screenW, gridW), LinearLayout.LayoutParams(screenW, -1))
         ps.addView(row, ViewGroup.LayoutParams(-2, -1))
         ps.post { ps.scrollTo(currentPage * screenW, 0) }
@@ -941,6 +989,8 @@ class MainActivity : Activity() {
         }
 
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        dock.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        searchPill.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         content.addView(ps, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = gridTop })
         content.addView(pageDots, LinearLayout.LayoutParams(-1, dotsH))
         content.addView(searchPill, LinearLayout.LayoutParams(-2, pillH).apply {
@@ -957,7 +1007,7 @@ class MainActivity : Activity() {
         maybeAskDefault()
     }
 
-    private fun buildHomePage(page: Int, cols: Int, rowH: Int, widgetsH: Int, shown: List<Int>, cellW: Int, sidePad: Int): View {
+    private fun buildHomePage(page: Int, cols: Int, rowH: Int, widgetsH: Int, shown: List<WRow>, cellW: Int, sidePad: Int): View {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
@@ -983,10 +1033,10 @@ class MainActivity : Activity() {
             }
         }
         if (page == 0 && shown.isNotEmpty()) {
-            val wc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+            val wc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.TOP or Gravity.START; clipChildren = false }
             widgetContainer = wc
             renderHomeWidgets(shown)
-            container.addView(wc, LinearLayout.LayoutParams(-1, widgetsH))
+            container.addView(wc, LinearLayout.LayoutParams(-1, widgetsH).apply { leftMargin = pt(15f) })
         } else if (page == 0) {
             widgetContainer = null
         }
@@ -1035,8 +1085,8 @@ class MainActivity : Activity() {
             val rest = if (list.size <= 4) emptyList() else list.drop(3)
             val tile = LibraryTile(
                 this,
-                first.map { IconDrawable(it.icon, iconStyle, backdrop, density) },
-                rest.take(4).map { IconDrawable(it.icon, 0, null, density) },
+                first.map { IconDrawable(it.icon, iconStyle, backdrop, density, it.packageName) },
+                rest.take(4).map { IconDrawable(it.icon, 0, null, density, it.packageName) },
                 glassSurface(0.22f, pt(26).toFloat(), null, false)
             ) { v, slot ->
                 if (slot in first.indices) openApp(first[slot], v)
@@ -1068,7 +1118,7 @@ class MainActivity : Activity() {
     private fun appCell(app: LaunchApp, dock: Boolean, ctx: Int = CTX_LIBRARY, folderId: String? = null): View {
         val iconPx = iconSizePx()
         val iconView = View(this).apply {
-            background = IconDrawable(app.icon, iconStyle, backdrop, resources.displayMetrics.density)
+            background = IconDrawable(app.icon, iconStyle, backdrop, resources.displayMetrics.density, app.packageName)
             contentDescription = app.label
         }
         val showLabel = !dock && prefs.getBoolean(KEY_LABELS, true)
@@ -1085,7 +1135,7 @@ class MainActivity : Activity() {
     private fun folderCell(raw: String): View {
         val f = parseFolder(raw)
         val density = resources.displayMetrics.density
-        val minis = f.pkgs.take(9).mapNotNull { appOf(it) }.map { IconDrawable(it.icon, 0, null, density) }
+        val minis = f.pkgs.take(9).mapNotNull { appOf(it) }.map { IconDrawable(it.icon, 0, null, density, it.packageName) }
         val preview = FolderPreview(this, minis, glassSurface(0.22f, 0f, null, true))
         preview.contentDescription = f.name
         return buildCell(
@@ -1177,24 +1227,53 @@ class MainActivity : Activity() {
             }
             false
         }
+        var armed = false
+        var lastSide = 0
+        val arm = Runnable {
+            armed = true
+            cell.translationX = 0f
+            cell.animate().scaleX(1.16f).scaleY(1.16f).setDuration(180).setInterpolator(spring).start()
+            cell.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        fun reset() {
+            hoverHandler.removeCallbacks(arm)
+            armed = false
+            lastSide = 0
+            cell.animate().scaleX(1f).scaleY(1f).translationX(0f).setDuration(200).setInterpolator(spring).start()
+        }
+        val targetIsFolder = isFolder(key)
         cell.setOnDragListener { target, event ->
             when (event.action) {
                 DragEvent.ACTION_DRAG_STARTED -> true
-                DragEvent.ACTION_DRAG_ENTERED -> { target.animate().scaleX(1.07f).scaleY(1.07f).setDuration(90).start(); true }
-                DragEvent.ACTION_DRAG_EXITED -> { target.animate().scaleX(1f).scaleY(1f).setDuration(90).start(); true }
-                DragEvent.ACTION_DROP -> {
-                    target.scaleX = 1f
-                    target.scaleY = 1f
-                    val from = event.localState as? String
-                    if (from != null && from != key) {
-                        val center = event.x > target.width * 0.28f && event.x < target.width * 0.72f
-                        dropOnItem(from, key, center)
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    armed = false
+                    if (!targetIsFolder) hoverHandler.postDelayed(arm, 650)
+                    true
+                }
+                DragEvent.ACTION_DRAG_LOCATION -> {
+                    // Until a deliberate hover, show where the icon will land: this cell slides aside.
+                    if (!armed) {
+                        val before = event.x < target.width / 2f
+                        val side = if (before) 1 else -1
+                        if (side != lastSide) {
+                            lastSide = side
+                            target.animate().translationX(side * pt(10f).toFloat()).setDuration(120).start()
+                        }
                     }
                     true
                 }
+                DragEvent.ACTION_DRAG_EXITED -> { reset(); true }
+                DragEvent.ACTION_DROP -> {
+                    val from = event.localState as? String
+                    val wasArmed = armed
+                    val before = event.x < target.width / 2f
+                    val centre = event.x > target.width * 0.25f && event.x < target.width * 0.75f
+                    reset()
+                    if (from != null && from != key) dropOnItem(from, key, wasArmed || (targetIsFolder && centre), before)
+                    true
+                }
                 DragEvent.ACTION_DRAG_ENDED -> {
-                    target.scaleX = 1f
-                    target.scaleY = 1f
+                    reset()
                     dragging = false
                     edgeHandler.removeCallbacksAndMessages(null)
                     true
@@ -1463,6 +1542,7 @@ class MainActivity : Activity() {
         drawerOpen = true
         editMode = false
         customizeOpen = false
+        quietUntil = android.os.SystemClock.uptimeMillis() + 2500
         unit = computeUnit()
         root = FrameLayout(this)
         addWallpaperBackground(root)
@@ -1699,29 +1779,117 @@ class MainActivity : Activity() {
         }
     }
 
-    /** iOS widget sizes: small 155x155 pt, medium 329x155 pt, large 329x345 pt. */
-    private fun widgetSizePx(info: AppWidgetProviderInfo): Pair<Int, Int> {
-        val d = resources.displayMetrics.density
-        val wide = info.minWidth / d > 200f
-        val tall = info.minHeight / d > 200f
-        return Pair(if (wide) homeGridW else pt(155f), if (tall) pt(345f) else pt(155f))
+    // ---- widgets: iOS sizes. Small 2x2 (155 pt), Medium 4x2 (330 x 155 pt), Large 4x4 (330 x 345 pt).
+    // Odd Android shapes (1x2, 3x2 ...) are snapped to the nearest of these instead of being stretched.
+
+    private fun widgetInnerW() = homeGridW - pt(30f)
+
+    private fun widgetDims(size: Int): Pair<Int, Int> {
+        val inner = widgetInnerW()
+        val small = (inner - pt(20f)) / 2
+        return when (size) {
+            0 -> Pair(small, small)
+            1 -> Pair(inner, small)
+            else -> Pair(inner, pt(345f))
+        }
     }
 
-    /** The newest (up to two) widgets that fit in [maxH] pixels of the first page. */
-    private fun shownWidgets(maxH: Int): List<Int> {
-        var total = 0
-        val out = mutableListOf<Int>()
-        for (id in widgetIds.takeLast(2).reversed()) {
-            val info = widgetManager.getAppWidgetInfo(id) ?: continue
-            val h = widgetSizePx(info).second + pt(16f)
-            if (total + h <= maxH) { out.add(0, id); total += h }
+    private fun savedWidgetSize(id: Int): Int? = prefs.getString(KEY_WIDGET_SIZES, "").orEmpty().split(",")
+        .mapNotNull { e -> val p = e.split(":"); if (p.size == 2 && p[0].toIntOrNull() == id) p[1].toIntOrNull() else null }
+        .firstOrNull()
+
+    private fun setWidgetSize(id: Int, size: Int) {
+        val rest = prefs.getString(KEY_WIDGET_SIZES, "").orEmpty().split(",").filter { it.isNotBlank() && !it.startsWith("$id:") }
+        prefs.edit().putString(KEY_WIDGET_SIZES, (rest + "$id:$size").joinToString(",")).apply()
+        refresh()
+    }
+
+    /** Default size from the widget's own minimum size (in launcher cells). */
+    private fun defaultWidgetSize(info: AppWidgetProviderInfo): Int {
+        val d = resources.displayMetrics.density
+        val cw = ((info.minWidth / d + 30f) / 70f).toInt().coerceAtLeast(1)
+        val ch = ((info.minHeight / d + 30f) / 70f).toInt().coerceAtLeast(1)
+        return when {
+            ch >= 3 -> 2
+            cw >= 3 -> 1
+            else -> 0
         }
-        return out
+    }
+
+    private fun widgetRows(maxH: Int): List<WRow> {
+        val all = mutableListOf<WItem>()
+        val clock = prefs.getInt(KEY_CLOCK_WIDGET, 2)
+        if (clock > 0) all.add(WItem(-1, clock - 1))
+        for (id in widgetIds) {
+            val info = widgetManager.getAppWidgetInfo(id) ?: continue
+            all.add(WItem(id, savedWidgetSize(id) ?: defaultWidgetSize(info)))
+        }
+        val gap = pt(18f)
+        val rows = mutableListOf<WRow>()
+        var total = 0
+        var i = 0
+        while (i < all.size) {
+            val first = all[i]
+            val pair = first.size == 0 && i + 1 < all.size && all[i + 1].size == 0
+            val row = if (pair) WRow(listOf(first, all[i + 1]), widgetDims(0).second) else WRow(listOf(first), widgetDims(first.size).second)
+            if (total + row.h + gap > maxH) break
+            rows.add(row)
+            total += row.h + gap
+            i += if (pair) 2 else 1
+        }
+        return rows
+    }
+
+    private fun roundOutline(v: View) {
+        val radius = pt(22f).toFloat()
+        v.outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: android.graphics.Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, radius)
+            }
+        }
+        v.clipToOutline = true
+    }
+
+    /** Built-in clock and date card, shown by default at the top of the first page. */
+    private fun clockCard(size: Int): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(pt(20f), pt(8f), pt(20f), pt(8f))
+            background = glassSurface(0.16f, pt(22f).toFloat())
+        }
+        card.addView(android.widget.TextClock(this).apply {
+            format12Hour = "h:mm"
+            format24Hour = "HH:mm"
+            setTextColor(Color.WHITE)
+            px(if (size == 0) 46f else 66f)
+            includeFontPadding = false
+            typeface = android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL)
+        })
+        card.addView(android.widget.TextClock(this).apply {
+            format12Hour = "EEEE, MMM d"
+            format24Hour = "EEEE, MMM d"
+            setTextColor(Color.argb(215, 255, 255, 255))
+            px(if (size == 0) 13f else 16f)
+            includeFontPadding = false
+        })
+        roundOutline(card)
+        card.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        card.setOnLongClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            showMenu(it, listOf(
+                Act(if (size == 0) "Small  ✓" else "Small") { prefs.edit().putInt(KEY_CLOCK_WIDGET, 1).apply(); refresh() },
+                Act(if (size == 1) "Medium  ✓" else "Medium") { prefs.edit().putInt(KEY_CLOCK_WIDGET, 2).apply(); refresh() },
+                Act("Hide clock", true) { prefs.edit().putInt(KEY_CLOCK_WIDGET, 0).apply(); refresh() }
+            ))
+            true
+        }
+        return card
     }
 
     private fun saveWidget(id: Int) {
         if (id !in widgetIds) {
-            if (widgetIds.size >= 2) widgetHost.deleteAppWidgetId(widgetIds.removeAt(0))
+            if (widgetIds.size >= 6) widgetHost.deleteAppWidgetId(widgetIds.removeAt(0))
             widgetIds.add(id)
         }
         getPreferences(MODE_PRIVATE).edit().putString(KEY_WIDGETS, widgetIds.joinToString(",")).apply()
@@ -1734,48 +1902,47 @@ class MainActivity : Activity() {
         showHome()
     }
 
-    private fun renderHomeWidgets(ids: List<Int>) {
+    private fun renderHomeWidgets(rows: List<WRow>) {
         val container = widgetContainer ?: return
         container.removeAllViews()
-        ids.forEach { id ->
-            val info = widgetManager.getAppWidgetInfo(id)
-            if (info == null) {
-                widgetIds.remove(id)
-                return@forEach
-            }
-            try {
-                val (w, h) = widgetSizePx(info)
-                val hostView: AppWidgetHostView = widgetHost.createView(this, id, info)
-                val d = resources.displayMetrics.density
-                val wDp = (w / d).toInt()
-                val hDp = (h / d).toInt()
-                hostView.updateAppWidgetSize(Bundle(), wDp, hDp, wDp, hDp)
-                hostView.setPadding(0, 0, 0, 0)
-                hostView.background = glassSurface(0.16f, pt(22f).toFloat())
-                val radius = pt(22f).toFloat()
-                hostView.outlineProvider = object : android.view.ViewOutlineProvider() {
-                    override fun getOutline(view: View, outline: android.graphics.Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, radius)
+        val gap = pt(18f)
+        val d = resources.displayMetrics.density
+        rows.forEach { row ->
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; clipChildren = false }
+            row.items.forEachIndexed { index, item ->
+                val (w, h) = widgetDims(item.size)
+                val view: View = if (item.id == -1) {
+                    clockCard(item.size)
+                } else {
+                    val info = widgetManager.getAppWidgetInfo(item.id)
+                    try {
+                        val hostView: AppWidgetHostView = widgetHost.createView(this, item.id, info)
+                        val wDp = (w / d).toInt()
+                        val hDp = (h / d).toInt()
+                        hostView.updateAppWidgetSize(Bundle(), wDp, hDp, wDp, hDp)
+                        hostView.setPadding(0, 0, 0, 0)
+                        hostView.background = glassSurface(0.16f, pt(22f).toFloat())
+                        roundOutline(hostView)
+                        hostView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        hostView.setOnLongClickListener {
+                            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            fun label(n: String, sz: Int) = if (item.size == sz) "$n  ✓" else n
+                            showMenu(it, listOf(
+                                Act(label("Small", 0)) { setWidgetSize(item.id, 0) },
+                                Act(label("Medium", 1)) { setWidgetSize(item.id, 1) },
+                                Act(label("Large", 2)) { setWidgetSize(item.id, 2) },
+                                Act("Remove widget", true) { removeWidget(item.id) }
+                            ))
+                            true
+                        }
+                        hostView
+                    } catch (_: Exception) {
+                        actionChip("Widget unavailable · tap to remove") { removeWidget(item.id) }
                     }
                 }
-                hostView.clipToOutline = true
-                hostView.setOnLongClickListener {
-                    android.app.AlertDialog.Builder(this)
-                        .setTitle("Home widget")
-                        .setMessage("Remove this widget from the home screen?")
-                        .setNegativeButton("Cancel", null)
-                        .setPositiveButton("Remove") { _, _ -> removeWidget(id) }
-                        .show()
-                    true
-                }
-                container.addView(hostView, LinearLayout.LayoutParams(w, h).apply {
-                    bottomMargin = pt(16f)
-                    gravity = Gravity.START
-                })
-            } catch (_: Exception) {
-                container.addView(actionChip("Widget unavailable · tap to remove") { removeWidget(id) },
-                    LinearLayout.LayoutParams(-1, dp(48)))
+                line.addView(view, LinearLayout.LayoutParams(w, h).apply { if (index > 0) leftMargin = pt(20f) })
             }
+            container.addView(line, LinearLayout.LayoutParams(-2, row.h).apply { bottomMargin = gap })
         }
     }
 
@@ -2048,6 +2215,10 @@ class MainActivity : Activity() {
         private const val KEY_WALLPAPER_DIM = "wallpaper_dim"
         private const val KEY_COLUMNS = "home_columns"
         private const val KEY_MAX_FPS = "max_refresh_rate"
+        private const val KEY_QUALITY = "quality_mode"
+        private const val KEY_AUTO_LEVEL = "auto_quality_level"
+        private const val KEY_CLOCK_WIDGET = "builtin_clock"
+        private const val KEY_WIDGET_SIZES = "widget_sizes"
         private const val KEY_ASKED_DEFAULT = "asked_default_home"
         private const val HOST_ID = 0x4C51
         private const val wallpaperRequest = 4104
